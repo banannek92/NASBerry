@@ -1,0 +1,5 @@
+{
+  "name": "Pi File Manager",
+  "description": "Web-based NAS file manager, audio player, media gallery, and torrent client for Raspberry Pi",
+  "requestFramePermissions": []
+}

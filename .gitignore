@@ -1,0 +1,26 @@
+node_modules/
+build/
+dist/
+dev-dist/
+coverage/
+.DS_Store
+*.log
+*.tsbuildinfo
+.env*
+!.env.example
+update.sh
+
+# Runtime & user-specific generated files
+config.json
+.nasberry/
+.cache/
+cookies*.txt
+favorites*.json
+progress*.json
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+public/assets/aistudio/
+.aistudio/
