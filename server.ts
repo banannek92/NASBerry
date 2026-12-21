@@ -5265,6 +5265,8 @@ async function startServer() {
     ytQueue.push(item);
     if (!ytStatus.isActive) {
       playYtQueueItem(ytQueue.length - 1, typeof startAt === 'number' ? startAt : undefined);
+    } else if (getNextAutoPlayYtItem()?.id === item?.id) {
+      maybePrefetchNextYtItem();
     }
     res.json({ success: true, queue: ytQueue });
   });
@@ -5277,6 +5279,8 @@ async function startServer() {
         playYtQueueItem(ytCurrentIndex);
       } else if (index < ytCurrentIndex) {
         ytCurrentIndex--;
+      } else if (ytStatus.isActive && index === ytCurrentIndex + 1) {
+        maybePrefetchNextYtItem();
       }
     }
     res.json({ success: true, queue: ytQueue });

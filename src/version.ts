@@ -1,10 +1,11 @@
 /**
  * Application version metadata and release changelog displayed in Settings -> System.
  */
-export const APP_VERSION = "1.25.4";
-export const APP_BUILD_DATE = "2026-12-21 20:22:15";
+export const APP_VERSION = "1.25.5";
+export const APP_BUILD_DATE = "2026-12-21 21:09:34";
 export const APP_AUTHOR = "NASBerry";
 export const APP_CHANGELOG = [
+  "1.25.5 - Triggered YouTube next-track pre-fetch immediately when a track enters the next-up queue slot (instead of waiting until 28s before the current song ends) so manual skips are faster",
   "1.25.4 - Prioritized Node.js over Deno as the default yt-dlp JS runtime on Node 20+ (benchmarked faster on ARM64 Raspberry Pi 5 with automatic Deno fallback) and added a 10-minute verified stream URL cache (evicted on mpv failure) for instant replays",
   "1.25.3 - Improved update script path resolution in /api/system/update: expands ~/ paths and resolves relative paths against the server.ts directory first (falling back to process.cwd()) so updates work regardless of service working directory",
   "1.25.2 - Sped up YouTube playback startup by deferring cooled no-cookie strategies behind healthy cookie strategies (instead of waiting ~15s+ on 403ing clients), adding missing_pot and web_embedded no-cookie strategies, applying exponential failure cooldowns (20m up to 6h) including 'Requested format is not available', prioritizing tv_mweb_pot_cookies, and forwarding merged format HTTP headers to mpv",
