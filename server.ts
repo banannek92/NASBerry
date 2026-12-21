@@ -1064,11 +1064,52 @@ async function startServer() {
     updateLogFile: string
   ): Promise<'systemd-run' | 'systemd-run-user' | 'setsid'> => {
     const unitName = `nasberry-update-${Date.now()}`;
-    const wrapperCmd = 'sleep 1; echo "[NASBerry] Executing updater: $1 ($(date -Is))" >> "$2"; exec /bin/bash "$1" >> "$2" 2>&1';
-    const unitArgs = [
+    const scriptDir = path.dirname(resolvedScriptPath);
+    const baseEnv = getAudioEnv();
+    const homeDir = baseEnv.HOME || os.homedir();
+    let userName = baseEnv.USER || baseEnv.LOGNAME || '';
+    if (!userName) {
+      try {
+        userName = os.userInfo().username || '';
+      } catch {}
+    }
+    const pm2Home = baseEnv.PM2_HOME || (homeDir ? path.join(homeDir, '.pm2') : '');
+    const updaterEnv: NodeJS.ProcessEnv = {
+      ...baseEnv,
+      ...(homeDir ? { HOME: homeDir } : {}),
+      ...(userName ? { USER: userName, LOGNAME: userName } : {}),
+      ...(pm2Home && fs.existsSync(pm2Home) ? { PM2_HOME: pm2Home } : {}),
+    };
+
+    const forwardedKeys = [
+      'HOME',
+      'USER',
+      'LOGNAME',
+      'PM2_HOME',
+      'PATH',
+      'LANG',
+      'LC_ALL',
+      'XDG_RUNTIME_DIR',
+      'DBUS_SESSION_BUS_ADDRESS',
+      'PULSE_SERVER',
+      'SSH_AUTH_SOCK',
+      'NVM_DIR',
+    ];
+    const setenvArgs: string[] = [];
+    for (const key of forwardedKeys) {
+      const val = updaterEnv[key];
+      if (typeof val === 'string' && val.length > 0 && !val.includes('\0')) {
+        setenvArgs.push(`--setenv=${key}=${val}`);
+      }
+    }
+
+    const wrapperCmd = 'sleep 1; echo "[NASBerry] Executing updater: $1 (user=$(id -un), home=${HOME:-<unset>}, $(date -Is))" >> "$2"; exec /bin/bash "$1" >> "$2" 2>&1';
+    const baseUnitArgs = [
       `--unit=${unitName}`,
       '--description=NASBerry External Updater',
       '--collect',
+      `--working-directory=${scriptDir}`,
+      ...setenvArgs,
       '/bin/bash',
       '-c',
       wrapperCmd,
@@ -1082,25 +1123,34 @@ async function startServer() {
         execFile(cmd, args, { env, timeout: 2500 }, (err) => resolve(!err));
       });
 
-    // 1) System-level transient systemd unit (escapes system service cgroup completely)
-    if (typeof process.getuid === 'function' && process.getuid() === 0) {
-      if (await runSystemdUnit('systemd-run', unitArgs)) {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    const gid = typeof process.getgid === 'function' ? process.getgid() : null;
+
+    if (uid !== null && uid !== 0) {
+      // 1) For non-root users, prefer user-level transient unit so HOME/SSH/PM2 and file ownership stay intact
+      if (await runSystemdUnit('systemd-run', ['--user', ...baseUnitArgs], updaterEnv)) {
+        return 'systemd-run-user';
+      }
+      // 2) System-level transient unit fallback preserving UID/GID and environment
+      const uidArgs = [`--uid=${uid}`, ...(gid !== null ? [`--gid=${gid}`] : [])];
+      if (await runSystemdUnit('sudo', ['-n', 'systemd-run', ...uidArgs, ...baseUnitArgs], updaterEnv)) {
         return 'systemd-run';
       }
-    } else if (await runSystemdUnit('sudo', ['-n', 'systemd-run', ...unitArgs])) {
-      return 'systemd-run';
-    }
-
-    // 2) User-level transient systemd unit (separate user@uid cgroup, unaffected by system service restart)
-    if (await runSystemdUnit('systemd-run', ['--user', ...unitArgs], getAudioEnv())) {
-      return 'systemd-run-user';
+    } else {
+      // Running as root: system-level transient unit with explicit HOME/PATH/PM2_HOME preserved
+      if (await runSystemdUnit('systemd-run', baseUnitArgs, updaterEnv)) {
+        return 'systemd-run';
+      }
+      if (await runSystemdUnit('systemd-run', ['--user', ...baseUnitArgs], updaterEnv)) {
+        return 'systemd-run-user';
+      }
     }
 
     // 3) Detached session fallback for non-systemd hosts (uses positional args, zero shell interpolation)
     const child = spawn(
       '/bin/bash',
       ['-c', wrapperCmd, 'nasberry-updater', resolvedScriptPath, updateLogFile],
-      { detached: true, stdio: 'ignore', env: getAudioEnv() }
+      { detached: true, stdio: 'ignore', cwd: scriptDir, env: updaterEnv }
     );
     child.unref();
     return 'setsid';
@@ -3769,12 +3819,14 @@ async function startServer() {
 
   type YtStrategyId =
     | 'default_nocookie'
-    | 'android_nocookie'
+    | 'tv_mweb_pot_nocookie'
+    | 'web_embedded_nocookie'
     | 'android_vr_nocookie'
+    | 'android_nocookie'
+    | 'tv_mweb_pot_cookies'
     | 'default_cookies'
     | 'tv_safari_cookies'
     | 'tv_cookies'
-    | 'tv_mweb_pot_cookies'
     | 'web_mweb_cookies';
 
   interface YtExtractionStrategy {
@@ -3797,15 +3849,17 @@ async function startServer() {
 
   const YT_NO_COOKIE_STRATEGIES: YtExtractionStrategy[] = [
     { id: 'default_nocookie', label: 'default (no cookies)', includeCookies: false, needsJsChallenge: true, extraArgs: [] },
-    { id: 'android_nocookie', label: 'android (no cookies)', includeCookies: false, needsJsChallenge: false, extraArgs: ['--extractor-args', 'youtube:player_client=android'] },
+    { id: 'tv_mweb_pot_nocookie', label: 'tv,web_creator,mweb+missing_pot (no cookies)', includeCookies: false, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=tv,web_creator,mweb;formats=missing_pot'] },
+    { id: 'web_embedded_nocookie', label: 'web_embedded,web+missing_pot (no cookies)', includeCookies: false, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=web_embedded,web;formats=missing_pot'] },
     { id: 'android_vr_nocookie', label: 'android_vr (no cookies)', includeCookies: false, needsJsChallenge: false, extraArgs: ['--extractor-args', 'youtube:player_client=android_vr'] },
+    { id: 'android_nocookie', label: 'android (no cookies)', includeCookies: false, needsJsChallenge: false, extraArgs: ['--extractor-args', 'youtube:player_client=android'] },
   ];
 
   const YT_COOKIE_STRATEGIES: YtExtractionStrategy[] = [
+    { id: 'tv_mweb_pot_cookies', label: 'tv,web_creator,mweb+missing_pot+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=tv,web_creator,mweb;formats=missing_pot'] },
     { id: 'default_cookies', label: 'default+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: [] },
     { id: 'tv_safari_cookies', label: 'tv,web_safari+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=tv,web_safari'] },
     { id: 'tv_cookies', label: 'tv+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=tv'] },
-    { id: 'tv_mweb_pot_cookies', label: 'tv,web_creator,mweb+missing_pot+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=tv,web_creator,mweb;formats=missing_pot'] },
     { id: 'web_mweb_cookies', label: 'web_creator,mweb,web+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=web_creator,mweb,web'] },
   ];
 
@@ -3875,7 +3929,10 @@ async function startServer() {
     s.consecutiveFails += 1;
     s.lastFailAt = Date.now();
     if (cooldownMs > 0) {
-      s.cooldownUntil = Math.max(s.cooldownUntil, Date.now() + cooldownMs);
+      // Exponential backoff for persistently failing clients (20m -> 40m -> 80m -> ... capped at 6h)
+      const multiplier = Math.min(18, Math.pow(2, Math.max(0, s.consecutiveFails - 1)));
+      const effectiveCooldown = Math.min(6 * 60 * 60 * 1000, cooldownMs * multiplier);
+      s.cooldownUntil = Math.max(s.cooldownUntil, Date.now() + effectiveCooldown);
     }
     scheduleSaveYtStrategyStats();
   };
@@ -4094,18 +4151,24 @@ async function startServer() {
         if (res.ok && res.stdout.trim()) {
           try {
             const info = JSON.parse(res.stdout);
-            const streamUrl: string | undefined =
-              info?.url ||
-              info?.requested_formats?.find((f: any) => f?.url && f?.acodec !== 'none')?.url ||
-              info?.requested_formats?.[0]?.url;
+            const selectedFmt: any = info?.url
+              ? info
+              : info?.requested_formats?.find((f: any) => f?.url && f?.acodec !== 'none') ||
+                info?.requested_formats?.[0];
+            const streamUrl: string | undefined = selectedFmt?.url;
             if (streamUrl) {
+              const mergedHeaders: Record<string, string> = {
+                ...(info?.http_headers && typeof info.http_headers === 'object' ? info.http_headers : {}),
+                ...(selectedFmt?.http_headers && typeof selectedFmt.http_headers === 'object' ? selectedFmt.http_headers : {}),
+              };
+              const hasHeaders = Object.keys(mergedHeaders).length > 0;
               options.onStepLog?.(`Strategy ${stepLabel} resolved stream in ${stepElapsedSec}s.`, 'success');
               return {
                 ok: true,
                 streamUrl,
                 title: info?.title,
-                userAgent: info?.http_headers?.['User-Agent'],
-                httpHeaders: info?.http_headers && typeof info.http_headers === 'object' ? info.http_headers : undefined,
+                userAgent: mergedHeaders['User-Agent'] || mergedHeaders['user-agent'],
+                httpHeaders: hasHeaders ? mergedHeaders : undefined,
                 strategyId: strat.id,
                 clientUsed: strat.label,
                 usedCookies: strat.includeCookies,
@@ -4141,20 +4204,43 @@ async function startServer() {
           break;
         }
 
-        const needsCooldown = /403|needs to be reloaded|Sign in|not a bot|Error running deno/i.test(joinedDiag);
-        recordYtStrategyFailure(strat.id, needsCooldown ? 15 * 60 * 1000 : 0);
+        const needsCooldown = /403|needs to be reloaded|Sign in|not a bot|Error running deno|Requested format is not available/i.test(joinedDiag);
+        recordYtStrategyFailure(strat.id, needsCooldown ? 20 * 60 * 1000 : 0);
       }
       return null;
     };
 
-    if (noCookiePool.length > 0) {
-      const noCookieHit = await runStrategyList(noCookiePool, 'no-cookies', true);
+    const nowMs = Date.now();
+    const isCooled = (s: YtExtractionStrategy) => Boolean(ytStrategyStats[s.id] && ytStrategyStats[s.id].cooldownUntil > nowMs);
+    const activeNoCookiePool = noCookiePool.filter((s) => !isCooled(s));
+    const cooledNoCookiePool = noCookiePool.filter(isCooled);
+    const activeCookiePool = cookiePool.filter((s) => !isCooled(s));
+    const cooledCookiePool = cookiePool.filter(isCooled);
+
+    // 1) Try healthy (non-cooled) no-cookie strategies first — fast & avoids cookie rotation
+    if (activeNoCookiePool.length > 0) {
+      const noCookieHit = await runStrategyList(activeNoCookiePool, 'no-cookies', true);
       if (noCookieHit) return noCookieHit;
+    } else if (cooledNoCookiePool.length > 0 && activeCookiePool.length > 0) {
+      options.onStepLog?.(`All no-cookie strategies are on cooldown — jumping straight to healthy cookie strategies...`, 'info');
     }
 
-    if (!options.shouldAbort?.() && cookiePool.length > 0) {
-      const cookieHit = await runStrategyList(cookiePool, 'cookies', false);
+    // 2) Try healthy (non-cooled) cookie strategies before wasting ~15-30s on cooled strategies
+    if (!options.shouldAbort?.() && activeCookiePool.length > 0) {
+      const cookieHit = await runStrategyList(activeCookiePool, 'cookies', false);
       if (cookieHit) return cookieHit;
+    }
+
+    // 3) Last resort: retry cooled no-cookie strategies (unless video is known 18+)
+    if (!options.shouldAbort?.() && !detectedAgeRestricted && cooledNoCookiePool.length > 0) {
+      const cooledNoCookieHit = await runStrategyList(cooledNoCookiePool, 'no-cookies retry', true);
+      if (cooledNoCookieHit) return cooledNoCookieHit;
+    }
+
+    // 4) Last resort: retry cooled cookie strategies
+    if (!options.shouldAbort?.() && cooledCookiePool.length > 0) {
+      const cooledCookieHit = await runStrategyList(cooledCookiePool, 'cookies retry', false);
+      if (cooledCookieHit) return cooledCookieHit;
     }
 
     return {
@@ -4441,7 +4527,15 @@ async function startServer() {
         if (opts.httpHeaders) {
           for (const [k, v] of Object.entries(opts.httpHeaders)) {
             const lower = k.toLowerCase();
-            if (v && (lower === 'referer' || lower === 'origin')) {
+            if (
+              v &&
+              (lower === 'referer' ||
+                lower === 'origin' ||
+                lower === 'accept' ||
+                lower === 'accept-language' ||
+                lower === 'sec-fetch-mode' ||
+                lower === 'cookie')
+            ) {
               mpvArgs.push(`--http-header-fields-append=${k}: ${String(v).replace(/[\r\n]+/g, ' ')}`);
             }
           }
