@@ -86,9 +86,10 @@ Four integrated audio backends share unified **WirePlumber (`wpctl`) volume cont
   - Extracted embedded album artwork (`music-metadata`) with cached playback controls: Shuffle, Repeat, Consume, quick jump buttons (`-60s`, `-30s`, `-15s`, `+15s`, `+30s`, `+60s`), interactive **hold-and-drag seek tooltip**, clickable timestamps (jump to exact `mm:ss` or toggle remaining time), and **automatic resume memory** for long local tracks & audiobooks (default **≥ 10 minutes**, configurable `5–30 min` or disabled in **Settings → Player & Audio**).
 - **YouTube Audio (`yt-dlp` + `mpv`):**
   - Search YouTube directly without browser ads, save favorites (`~/.nasberry/youtube_library.json`), build a queue, and stream audio-only via `mpv` over IPC socket (`/tmp/mpvsocket`).
-  - **Next-track pre-resolution:** Automatically resolves the stream URL of the next queued video ~28 seconds before the current track finishes for near-instant transitions.
+  - **No-cookies-first adaptive extraction:** Public tracks start immediately without cookies (preventing unnecessary delays and token rotation), dynamically ranking strategies by real playback success (`~/.nasberry/youtube_strategy_stats.json`), validating pre-fetched streams (`HTTP 403` cooldown protection), and automatically falling back from Deno to Node.js if the Deno JS runtime fails.
+  - **Next-track pre-resolution:** Automatically resolves and probes the stream URL of the next queued video ~28 seconds before the current track finishes for near-instant transitions.
   - **Resume memory:** Remembers watch/listen position (`~/.nasberry/youtube_progress.json`) and offers a resume prompt.
-  - **Age-restricted (18+) playback:** Upload `youtube_cookies.txt` in **Settings → Player & Audio**.
+  - **Age-restricted (18+) playback & alerts:** Detects age-restriction prompts immediately and switches directly to cookie strategies; favorites remember their `18+` status and last working strategy so repeat playback starts on the right client right away, and expired/missing cookies trigger a direct prompt linking to **Settings → Player & Audio**.
   - **Hardware buttons:** Registers an **MPRIS2 D-Bus service** (`org.mpris.MediaPlayer2.nasberry_youtube`) + listens to AVRCP `/dev/input/event*` media keys so Play/Pause/Next/Previous buttons on Bluetooth speakers control YouTube natively.
 - **Spotify Connect (`spotifyd` + `playerctl`):**
   - Displays live track metadata, album cover, playback position, shuffle/loop status, and full transport controls for `spotifyd` via `playerctl`.
@@ -484,7 +485,8 @@ All runtime settings, keys, caches, and databases are excluded from Git via `.gi
 | `./.cache/metadata.db` | SQLite WAL EXIF & file scan cache | Fast gallery loading without SD wear |
 | `./.cache/thumbnails/` | Sharp & FFmpeg JPEG thumbnails | Pruned automatically after 60 days |
 | `~/.nasberry/.secret.key` | Auto-generated 256-bit AES key (`0600`) | Encrypts `skPassword` in `config.json` |
-| `~/.nasberry/youtube_library.json` | Saved YouTube favorites | Survives repo wipes/updates |
+| `~/.nasberry/youtube_library.json` | Saved YouTube favorites (with `18+` & preferred strategy hints) | Survives repo wipes/updates |
+| `~/.nasberry/youtube_strategy_stats.json` | Dynamic YouTube extraction strategy scores & cooldowns | Adapts client order to real playback |
 | `~/.nasberry/youtube_progress.json` | YouTube resume timestamps | Survives repo wipes/updates |
 | `~/.nasberry/youtube_cookies.txt` | Optional incognito cookies for 18+ videos | Stored privately outside repo |
 | `~/.nasberry/mpc_progress.json` | Long local audio (≥ 10 min) resume positions | Survives repo wipes/updates |

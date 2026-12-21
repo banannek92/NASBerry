@@ -1,10 +1,11 @@
 /**
  * Application version metadata and release changelog displayed in Settings -> System.
  */
-export const APP_VERSION = "1.24.1";
-export const APP_BUILD_DATE = "2026-12-06 13:48:31";
+export const APP_VERSION = "1.25.0";
+export const APP_BUILD_DATE = "2026-12-21 10:26:51";
 export const APP_AUTHOR = "NASBerry";
 export const APP_CHANGELOG = [
+  "1.25.0 - Switched YouTube playback to no-cookies-first extraction with instant 18+ detection, dynamic strategy scoring & cooldowns (~/.nasberry/youtube_strategy_stats.json), automatic Deno-to-Node JS runtime fallback, HTTP 403 pre-fetch stream validation, per-favorite 18+ badge & preferred strategy memory, expired-cookies popup alert linking to Settings, and hardened playerctl audio environment propagation for Spotify Connect",
   "1.24.1 - Clarified Music Player resume memory labels & button texts (replacing technical 'MPC' wording in Settings and mini-player UI) to clearly distinguish local Music Player memory from YouTube playback memory, and synced README.md & .env.example with current v1.24 settings paths",
   "1.24.0 - Added bilingual UI (English / Čeština) with instant language switching in Settings -> General and persistent config storage; reorganized Settings from 9 into 8 cleaner categories (merging Formats + Slideshow + Thumbnail Cache into Media & Gallery, moving Music Folder to General and Bluetooth Auto-Sleep to Bluetooth); added Mini-Player visibility/auto-hide timeout settings, configurable MPC long-audio resume threshold, Last Update Log viewer (~/.nasberry/update.log), and Pironman 5 service restart / Raspberry Pi reboot & shutdown controls",
   "1.23.3 - Expanded README.md into a complete Raspberry Pi / Pironman 5 setup, module reference, systemd service, SKTorrent/Transmission, PipeWire/Bluetooth, and troubleshooting guide; added MIT LICENSE and excluded .aistudio/ in .gitignore",

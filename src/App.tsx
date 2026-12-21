@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { Menu, Folder, Image as ImageIcon, Upload, Download, Settings, ArrowLeft, Moon, Sun, Search, PlayCircle, RefreshCw, Bluetooth, Trash2, Loader2, Cpu, HardDrive, Thermometer, Info, Terminal, Copy, MoreVertical, Check, X, Edit2, Volume2, ListMusic, Waves, Youtube, KeyRound, Sliders, BookAudio, ArrowDown, ArrowUp, MemoryStick, Globe, Power, RotateCcw, MonitorPlay, Clock } from 'lucide-react';
 import { EQ_PRESETS, EqSettings, EqRuntimeStatus, clampEqDb } from './equalizerPresets';
 import { APP_VERSION, APP_BUILD_DATE, APP_AUTHOR, APP_CHANGELOG } from './version';
-import { AudioStateProvider } from './contexts/AudioStateContext';
+import { AudioStateProvider, type YtCookieAlertPayload } from './contexts/AudioStateContext';
 import { useFeedback } from './contexts/FeedbackContext';
 import { useLanguage } from './contexts/LanguageContext';
 import { type AppLanguage, type TranslationKey } from './i18n/translations';
@@ -2747,8 +2747,34 @@ export default function App() {
     );
   };
 
+  const handleYtCookieAlert = async (alert: YtCookieAlertPayload) => {
+    const titleKey =
+      alert.reason === 'missing'
+        ? 'music.ytCookieAlertTitleMissing'
+        : alert.reason === 'missing_auth'
+        ? 'music.ytCookieAlertTitleMissingAuth'
+        : 'music.ytCookieAlertTitleExpired';
+    const msgKey =
+      alert.reason === 'missing'
+        ? 'music.ytCookieAlertMsgMissing'
+        : alert.reason === 'missing_auth'
+        ? 'music.ytCookieAlertMsgMissingAuth'
+        : 'music.ytCookieAlertMsgExpired';
+    const openSettings = await confirmDialog({
+      title: t(titleKey),
+      message: t(msgKey, { title: alert.videoTitle || 'YouTube' }),
+      confirmLabel: t('music.ytCookieAlertOpenSettings'),
+      cancelLabel: t('music.ytCookieAlertClose'),
+      dangerous: true,
+    });
+    if (openSettings) {
+      setActiveSettingsTab('music');
+      setHistory((prev) => (prev[prev.length - 1] === 'settings' ? prev : [...prev, 'settings']));
+    }
+  };
+
   return (
-    <AudioStateProvider onServerEvents={syncServerEvents} onLogMessage={addToLog}>
+    <AudioStateProvider onServerEvents={syncServerEvents} onLogMessage={addToLog} onYtCookieAlert={handleYtCookieAlert}>
       <div className="min-h-screen bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-sans selection:bg-blue-100 dark:selection:bg-blue-900/50 transition-colors duration-300">
         <OfflineIndicator />
 

@@ -2253,6 +2253,63 @@ async function startServer() {
     res.json({ success: true, count: 0 });
   });
 
+  let cachedAudioEnv: { env: NodeJS.ProcessEnv; at: number } | null = null;
+  const getAudioEnv = (): NodeJS.ProcessEnv => {
+    const now = Date.now();
+    if (cachedAudioEnv && now - cachedAudioEnv.at < 15000) {
+      return cachedAudioEnv.env;
+    }
+    const env = { ...process.env };
+    if (!env.XDG_RUNTIME_DIR && typeof process.getuid === 'function') {
+      const runtimeDir = `/run/user/${process.getuid()}`;
+      if (fs.existsSync(runtimeDir)) {
+        env.XDG_RUNTIME_DIR = runtimeDir;
+      }
+    }
+    // Fallback if process runs without user XDG_RUNTIME_DIR or pipewire-0 lives under another /run/user/<uid>
+    if (!env.XDG_RUNTIME_DIR || !fs.existsSync(path.join(env.XDG_RUNTIME_DIR, 'pipewire-0'))) {
+      try {
+        if (fs.existsSync('/run/user')) {
+          for (const uidDir of fs.readdirSync('/run/user')) {
+            const candidate = path.join('/run/user', uidDir);
+            if (fs.existsSync(path.join(candidate, 'pipewire-0'))) {
+              env.XDG_RUNTIME_DIR = candidate;
+              break;
+            }
+          }
+        }
+      } catch {}
+    }
+    if (!env.PIPEWIRE_RUNTIME_DIR && env.XDG_RUNTIME_DIR && fs.existsSync(path.join(env.XDG_RUNTIME_DIR, 'pipewire-0'))) {
+      env.PIPEWIRE_RUNTIME_DIR = env.XDG_RUNTIME_DIR;
+    }
+    if (!env.DBUS_SESSION_BUS_ADDRESS && env.XDG_RUNTIME_DIR) {
+      const dbusBus = path.join(env.XDG_RUNTIME_DIR, 'bus');
+      if (fs.existsSync(dbusBus)) {
+        env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${dbusBus}`;
+      }
+    }
+    if (!env.PULSE_SERVER && env.XDG_RUNTIME_DIR) {
+      const pulseSock = path.join(env.XDG_RUNTIME_DIR, 'pulse/native');
+      if (fs.existsSync(pulseSock)) {
+        env.PULSE_SERVER = `unix:${pulseSock}`;
+      }
+    }
+    const extraPaths = [
+      path.dirname(process.execPath),
+      path.join(os.homedir(), '.deno/bin'),
+      path.join(os.homedir(), '.local/bin'),
+      '/usr/local/bin',
+      '/usr/bin',
+      '/bin'
+    ];
+    const currentPath = env.PATH ? env.PATH.split(':') : [];
+    const mergedPath = Array.from(new Set([...extraPaths, ...currentPath])).join(':');
+    env.PATH = mergedPath;
+    cachedAudioEnv = { env, at: now };
+    return env;
+  };
+
   const runMpcArgs = (args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> =>
     new Promise((resolve) => {
       execFile("mpc", args, { timeout: 5000 }, (err, stdout, stderr) => {
@@ -2271,7 +2328,7 @@ async function startServer() {
 
     stopNoise();
     stopYt();
-    execFile("playerctl", ["-p", "spotifyd", "pause"], () => {});
+    execFile("playerctl", ["-p", "spotifyd", "pause"], { env: getAudioEnv() }, () => {});
 
     if (startAt === 0) {
       removeMpcProgress(targetPath);
@@ -2363,7 +2420,7 @@ async function startServer() {
     if (["play", "toggle", "next", "prev"].includes(action)) {
       stopNoise();
       stopYt();
-      execFile("playerctl", ["-p", "spotifyd", "pause"], () => {});
+      execFile("playerctl", ["-p", "spotifyd", "pause"], { env: getAudioEnv() }, () => {});
     }
 
     const parsePosIndex = (val: unknown): string | null => {
@@ -2495,7 +2552,8 @@ async function startServer() {
 
   // --- Spotify Connect (spotifyd via playerctl / MPRIS) ---
   app.get("/api/spotify/status", (_req, res) => {
-    execFile("playerctl", ["-p", "spotifyd", "status"], (error, statusStdout) => {
+    const audioEnv = getAudioEnv();
+    execFile("playerctl", ["-p", "spotifyd", "status"], { env: audioEnv, timeout: 2500 }, (error, statusStdout) => {
       if (error) {
         return res.json({ isPlaying: false, isActive: false });
       }
@@ -2506,7 +2564,7 @@ async function startServer() {
       }
 
       const formatStr = "{{title}}|||{{artist}}|||{{album}}|||{{mpris:artUrl}}|||{{mpris:length}}";
-      execFile("playerctl", ["-p", "spotifyd", "metadata", "-f", formatStr], (metaError, metaStdout) => {
+      execFile("playerctl", ["-p", "spotifyd", "metadata", "-f", formatStr], { env: audioEnv, timeout: 2500 }, (metaError, metaStdout) => {
         if (metaError) {
           return res.json({ isPlaying: status === "Playing", isActive: true });
         }
@@ -2514,7 +2572,7 @@ async function startServer() {
         const parts = metaStdout.trim().split("|||");
         const [title, artist, album, artUrl, lengthStr] = parts;
         
-        execFile("playerctl", ["-p", "spotifyd", "position"], (posError, posStdout) => {
+        execFile("playerctl", ["-p", "spotifyd", "position"], { env: audioEnv, timeout: 2500 }, (posError, posStdout) => {
           let position = 0;
           if (!posError && posStdout) {
             position = parseFloat(posStdout.trim());
@@ -2525,10 +2583,10 @@ async function startServer() {
             duration = parseInt(lengthStr, 10) / 1000000;
           }
 
-          execFile("playerctl", ["-p", "spotifyd", "shuffle"], (shuffleError, shuffleStdout) => {
+          execFile("playerctl", ["-p", "spotifyd", "shuffle"], { env: audioEnv, timeout: 2500 }, (shuffleError, shuffleStdout) => {
             const isShuffle = !shuffleError && shuffleStdout.trim().toLowerCase() === "on";
             
-            execFile("playerctl", ["-p", "spotifyd", "loop"], (loopError, loopStdout) => {
+            execFile("playerctl", ["-p", "spotifyd", "loop"], { env: audioEnv, timeout: 2500 }, (loopError, loopStdout) => {
               const loopStatus = !loopError ? loopStdout.trim().toLowerCase() : "none";
               let repeatState = 0;
               if (loopStatus === "playlist") repeatState = 1;
@@ -2618,7 +2676,7 @@ async function startServer() {
         return res.status(400).json({ error: "Unknown action" });
     }
 
-    execFile("playerctl", playerctlArgs, (error, stdout, stderr) => {
+    execFile("playerctl", playerctlArgs, { env: getAudioEnv(), timeout: 3000 }, (error, stdout, stderr) => {
       if (error) {
         return res.status(500).json({ error: `Spotify action ${action} failed`, details: stderr || stdout });
       }
@@ -2633,6 +2691,7 @@ async function startServer() {
   const YT_LIBRARY_FILE = path.join(USER_DATA_DIR, 'youtube_library.json');
   const YT_COOKIES_FILE = path.join(USER_DATA_DIR, 'youtube_cookies.txt');
   const YT_PROGRESS_FILE = path.join(USER_DATA_DIR, 'youtube_progress.json');
+  const YT_STRATEGY_STATS_FILE = path.join(USER_DATA_DIR, 'youtube_strategy_stats.json');
   const EQ_SETTINGS_FILE = path.join(USER_DATA_DIR, 'equalizer.json');
   const EQ_CONF_FILE = path.join(USER_DATA_DIR, 'pipewire-eq.conf');
   const EQ_SINK_NODE_NAME = 'nasberry_eq_sink';
@@ -2897,57 +2956,6 @@ async function startServer() {
   const YT_DLP_BIN = resolveYtDlpPath();
   console.log(`[YouTube] Using yt-dlp binary: ${YT_DLP_BIN}`);
 
-  const getAudioEnv = (): NodeJS.ProcessEnv => {
-    const env = { ...process.env };
-    if (!env.XDG_RUNTIME_DIR && typeof process.getuid === 'function') {
-      const runtimeDir = `/run/user/${process.getuid()}`;
-      if (fs.existsSync(runtimeDir)) {
-        env.XDG_RUNTIME_DIR = runtimeDir;
-      }
-    }
-    // Fallback if process runs without user XDG_RUNTIME_DIR or pipewire-0 lives under another /run/user/<uid>
-    if (!env.XDG_RUNTIME_DIR || !fs.existsSync(path.join(env.XDG_RUNTIME_DIR, 'pipewire-0'))) {
-      try {
-        if (fs.existsSync('/run/user')) {
-          for (const uidDir of fs.readdirSync('/run/user')) {
-            const candidate = path.join('/run/user', uidDir);
-            if (fs.existsSync(path.join(candidate, 'pipewire-0'))) {
-              env.XDG_RUNTIME_DIR = candidate;
-              break;
-            }
-          }
-        }
-      } catch {}
-    }
-    if (!env.PIPEWIRE_RUNTIME_DIR && env.XDG_RUNTIME_DIR && fs.existsSync(path.join(env.XDG_RUNTIME_DIR, 'pipewire-0'))) {
-      env.PIPEWIRE_RUNTIME_DIR = env.XDG_RUNTIME_DIR;
-    }
-    if (!env.DBUS_SESSION_BUS_ADDRESS && env.XDG_RUNTIME_DIR) {
-      const dbusBus = path.join(env.XDG_RUNTIME_DIR, 'bus');
-      if (fs.existsSync(dbusBus)) {
-        env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${dbusBus}`;
-      }
-    }
-    if (!env.PULSE_SERVER && env.XDG_RUNTIME_DIR) {
-      const pulseSock = path.join(env.XDG_RUNTIME_DIR, 'pulse/native');
-      if (fs.existsSync(pulseSock)) {
-        env.PULSE_SERVER = `unix:${pulseSock}`;
-      }
-    }
-    const extraPaths = [
-      path.dirname(process.execPath),
-      path.join(os.homedir(), '.deno/bin'),
-      path.join(os.homedir(), '.local/bin'),
-      '/usr/local/bin',
-      '/usr/bin',
-      '/bin'
-    ];
-    const currentPath = env.PATH ? env.PATH.split(':') : [];
-    const mergedPath = Array.from(new Set([...extraPaths, ...currentPath])).join(':');
-    env.PATH = mergedPath;
-    return env;
-  };
-
   // Detect yt-dlp version & capabilities (--js-runtimes, --remote-components for YouTube EJS challenges)
   const ytDlpCapabilities = (() => {
     let version = "unknown";
@@ -2955,6 +2963,7 @@ async function startServer() {
     let supportsRemoteComponents = false;
     let hasDeno = false;
     let jsRuntimeArg: string | null = null;
+    let nodeFallbackArg: string | null = null;
     try {
       const audioEnv = getAudioEnv();
       try {
@@ -2980,23 +2989,41 @@ async function startServer() {
       ];
       hasDeno = denoCandidates.some(p => fs.existsSync(p));
 
-      if (supportsJsRuntimes && !hasDeno) {
-        const nodeMajor = parseInt(process.versions.node.split('.')[0], 10);
-        if (nodeMajor >= 20 && fs.existsSync(process.execPath) && !process.execPath.includes(',')) {
-          jsRuntimeArg = `node:${process.execPath}`;
+      const nodeMajor = parseInt(process.versions.node.split('.')[0], 10);
+      if (supportsJsRuntimes && nodeMajor >= 20 && fs.existsSync(process.execPath) && !process.execPath.includes(',')) {
+        nodeFallbackArg = `node:${process.execPath}`;
+        if (!hasDeno) {
+          jsRuntimeArg = nodeFallbackArg;
         }
       }
     } catch {}
-    return { version, supportsJsRuntimes, supportsRemoteComponents, hasDeno, jsRuntimeArg };
+    return { version, supportsJsRuntimes, supportsRemoteComponents, hasDeno, jsRuntimeArg, nodeFallbackArg };
   })();
   const ytDlpJsRuntimeArg = ytDlpCapabilities.jsRuntimeArg;
+  let ytPreferNodeFallbackUntil = 0;
   console.log(`[YouTube] yt-dlp v${ytDlpCapabilities.version} | deno=${ytDlpCapabilities.hasDeno} | jsRuntime=${ytDlpJsRuntimeArg || 'default'} | remoteComponents=${ytDlpCapabilities.supportsRemoteComponents}`);
 
   let ytProcess: ChildProcess | null = null;
   let ytPlayToken = 0;
   let ytQueue: any[] = [];
   let ytCurrentIndex = -1;
-  let ytStatus = {
+  let ytStatus: {
+    isActive: boolean;
+    isPlaying: boolean;
+    title: string;
+    channel: string;
+    duration: number;
+    position: number;
+    isSaved: boolean;
+    isShuffle: boolean;
+    repeatState: number;
+    lastError: string;
+    errorId: number;
+    cookieAlertId: number;
+    cookieAlertReason?: 'expired' | 'missing' | 'missing_auth';
+    cookieAlertVideoTitle?: string;
+    cookieAlertAt?: number;
+  } = {
     isActive: false,
     isPlaying: false,
     title: "",
@@ -3007,7 +3034,8 @@ async function startServer() {
     isShuffle: false,
     repeatState: 0, // 0 = off, 1 = all, 2 = one
     lastError: "",
-    errorId: 0
+    errorId: 0,
+    cookieAlertId: 0
   };
   let ytIpcSocket: net.Socket | null = null;
   let ytIpcRetryTimer: NodeJS.Timeout | null = null;
@@ -3739,13 +3767,207 @@ async function startServer() {
     }
   }
 
-  const buildYtDlpBaseCliArgs = (includeCookies: boolean, needsJsChallenge = true): string[] => {
+  type YtStrategyId =
+    | 'default_nocookie'
+    | 'android_nocookie'
+    | 'android_vr_nocookie'
+    | 'default_cookies'
+    | 'tv_safari_cookies'
+    | 'tv_cookies'
+    | 'tv_mweb_pot_cookies'
+    | 'web_mweb_cookies';
+
+  interface YtExtractionStrategy {
+    id: YtStrategyId;
+    label: string;
+    includeCookies: boolean;
+    needsJsChallenge: boolean;
+    extraArgs: string[];
+  }
+
+  interface YtStrategyStat {
+    successCount: number;
+    failCount: number;
+    consecutiveFails: number;
+    lastSuccessAt: number;
+    lastFailAt: number;
+    avgLatencyMs: number;
+    cooldownUntil: number;
+  }
+
+  const YT_NO_COOKIE_STRATEGIES: YtExtractionStrategy[] = [
+    { id: 'default_nocookie', label: 'default (no cookies)', includeCookies: false, needsJsChallenge: true, extraArgs: [] },
+    { id: 'android_nocookie', label: 'android (no cookies)', includeCookies: false, needsJsChallenge: false, extraArgs: ['--extractor-args', 'youtube:player_client=android'] },
+    { id: 'android_vr_nocookie', label: 'android_vr (no cookies)', includeCookies: false, needsJsChallenge: false, extraArgs: ['--extractor-args', 'youtube:player_client=android_vr'] },
+  ];
+
+  const YT_COOKIE_STRATEGIES: YtExtractionStrategy[] = [
+    { id: 'default_cookies', label: 'default+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: [] },
+    { id: 'tv_safari_cookies', label: 'tv,web_safari+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=tv,web_safari'] },
+    { id: 'tv_cookies', label: 'tv+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=tv'] },
+    { id: 'tv_mweb_pot_cookies', label: 'tv,web_creator,mweb+missing_pot+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=tv,web_creator,mweb;formats=missing_pot'] },
+    { id: 'web_mweb_cookies', label: 'web_creator,mweb,web+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=web_creator,mweb,web'] },
+  ];
+
+  const ALL_YT_STRATEGIES: YtExtractionStrategy[] = [...YT_NO_COOKIE_STRATEGIES, ...YT_COOKIE_STRATEGIES];
+
+  const loadYtStrategyStats = (): Record<string, YtStrategyStat> => {
+    try {
+      if (!fs.existsSync(YT_STRATEGY_STATS_FILE)) return {};
+      const parsed = JSON.parse(fs.readFileSync(YT_STRATEGY_STATS_FILE, 'utf-8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+
+  let ytStrategyStats: Record<string, YtStrategyStat> = loadYtStrategyStats();
+  let ytStrategyStatsSaveTimer: NodeJS.Timeout | null = null;
+  const ytLastTrackOutcome = new Map<string, { isAgeRestricted: boolean; preferredStrategy: YtStrategyId }>();
+
+  const scheduleSaveYtStrategyStats = () => {
+    if (ytStrategyStatsSaveTimer) return;
+    ytStrategyStatsSaveTimer = setTimeout(async () => {
+      ytStrategyStatsSaveTimer = null;
+      try {
+        if (!fs.existsSync(USER_DATA_DIR)) {
+          await fs.promises.mkdir(USER_DATA_DIR, { recursive: true, mode: 0o700 });
+        }
+        await fs.promises.writeFile(YT_STRATEGY_STATS_FILE, JSON.stringify(ytStrategyStats, null, 2));
+      } catch (e: any) {
+        console.warn('[YouTube] Failed to persist strategy stats:', e?.message || e);
+      }
+    }, 2000);
+  };
+
+  const getYtStrategyStat = (id: YtStrategyId): YtStrategyStat => {
+    if (!ytStrategyStats[id]) {
+      ytStrategyStats[id] = {
+        successCount: 0,
+        failCount: 0,
+        consecutiveFails: 0,
+        lastSuccessAt: 0,
+        lastFailAt: 0,
+        avgLatencyMs: 0,
+        cooldownUntil: 0,
+      };
+    }
+    return ytStrategyStats[id];
+  };
+
+  const recordYtStrategySuccess = (id: YtStrategyId | undefined, latencyMs: number) => {
+    if (!id) return;
+    const s = getYtStrategyStat(id);
+    s.successCount += 1;
+    s.consecutiveFails = 0;
+    s.lastSuccessAt = Date.now();
+    s.cooldownUntil = 0;
+    if (Number.isFinite(latencyMs) && latencyMs > 0) {
+      s.avgLatencyMs = s.avgLatencyMs > 0 ? Math.round(s.avgLatencyMs * 0.65 + latencyMs * 0.35) : Math.round(latencyMs);
+    }
+    scheduleSaveYtStrategyStats();
+  };
+
+  const recordYtStrategyFailure = (id: YtStrategyId | undefined, cooldownMs = 0) => {
+    if (!id) return;
+    const s = getYtStrategyStat(id);
+    s.failCount += 1;
+    s.consecutiveFails += 1;
+    s.lastFailAt = Date.now();
+    if (cooldownMs > 0) {
+      s.cooldownUntil = Math.max(s.cooldownUntil, Date.now() + cooldownMs);
+    }
+    scheduleSaveYtStrategyStats();
+  };
+
+  const resetYtCookieStrategyCooldowns = () => {
+    for (const strat of YT_COOKIE_STRATEGIES) {
+      const s = ytStrategyStats[strat.id];
+      if (s) {
+        s.cooldownUntil = 0;
+        s.consecutiveFails = 0;
+      }
+    }
+    scheduleSaveYtStrategyStats();
+  };
+
+  const sortStrategiesByScore = (
+    pool: YtExtractionStrategy[],
+    preferredStrategyId?: string,
+    excludeIds?: Set<string>
+  ): YtExtractionStrategy[] => {
+    const now = Date.now();
+    const baseOrder = new Map(pool.map((s, idx) => [s.id, idx]));
+    const filtered = excludeIds ? pool.filter(s => !excludeIds.has(s.id)) : [...pool];
+    return filtered.sort((a, b) => {
+      const sa = ytStrategyStats[a.id];
+      const sb = ytStrategyStats[b.id];
+      const aCooled = Boolean(sa && sa.cooldownUntil > now);
+      const bCooled = Boolean(sb && sb.cooldownUntil > now);
+      if (aCooled !== bCooled) return aCooled ? 1 : -1;
+
+      const aPref = Boolean(preferredStrategyId && a.id === preferredStrategyId);
+      const bPref = Boolean(preferredStrategyId && b.id === preferredStrategyId);
+      if (aPref !== bPref) return aPref ? -1 : 1;
+
+      const scoreOf = (st?: YtStrategyStat) => {
+        if (!st) return 0;
+        const recencyBonus = st.lastSuccessAt > 0 && st.lastSuccessAt > st.lastFailAt ? 3 : 0;
+        return st.successCount - st.consecutiveFails * 2 + recencyBonus;
+      };
+      const scoreDiff = scoreOf(sb) - scoreOf(sa);
+      if (scoreDiff !== 0) return scoreDiff;
+
+      const aSucc = sa?.lastSuccessAt || 0;
+      const bSucc = sb?.lastSuccessAt || 0;
+      if (bSucc !== aSucc) return bSucc - aSucc;
+
+      const aLat = sa?.avgLatencyMs || 0;
+      const bLat = sb?.avgLatencyMs || 0;
+      if (aLat > 0 && bLat > 0 && aLat !== bLat) return aLat - bLat;
+
+      return (baseOrder.get(a.id) ?? 99) - (baseOrder.get(b.id) ?? 99);
+    });
+  };
+
+  const updateYtFavoriteMetadata = (
+    videoId: string | undefined,
+    patch: { isAgeRestricted?: boolean; preferredStrategy?: YtStrategyId }
+  ) => {
+    if (!videoId) return;
+    const lib = loadYtLibrary();
+    const idx = lib.findIndex((i: any) => i.id === videoId);
+    if (idx === -1) return;
+    const existing = lib[idx];
+    const nextIsAge = patch.isAgeRestricted !== undefined ? Boolean(patch.isAgeRestricted || existing.isAgeRestricted) : existing.isAgeRestricted;
+    const nextPref = patch.preferredStrategy || existing.preferredStrategy;
+    if (existing.isAgeRestricted === nextIsAge && existing.preferredStrategy === nextPref) {
+      return;
+    }
+    lib[idx] = {
+      ...existing,
+      ...(nextIsAge ? { isAgeRestricted: true } : {}),
+      ...(nextPref ? { preferredStrategy: nextPref } : {}),
+    };
+    saveYtLibrary(lib);
+  };
+
+  const isAgeRestrictedDiag = (text: string): boolean =>
+    /Sign in to confirm your age|cookies-from-browser|Sorry, this content is age-restricted|age-restricted|LOGIN_REQUIRED/i.test(text);
+
+  const isBotCheckDiag = (text: string): boolean =>
+    /Sign in to confirm.*not a bot/i.test(text);
+
+  const buildYtDlpBaseCliArgs = (includeCookies: boolean, needsJsChallenge = true, forceNodeRuntime = false): string[] => {
     const args: string[] = [];
     if (includeCookies && hasValidYtCookies()) {
       args.push('--cookies', YT_COOKIES_FILE);
     }
-    if (needsJsChallenge && ytDlpJsRuntimeArg) {
-      args.push('--js-runtimes', ytDlpJsRuntimeArg);
+    const useNodeFallback =
+      forceNodeRuntime || (ytPreferNodeFallbackUntil > Date.now() && Boolean(ytDlpCapabilities.nodeFallbackArg));
+    const runtimeArg = useNodeFallback ? ytDlpCapabilities.nodeFallbackArg : ytDlpJsRuntimeArg;
+    if (needsJsChallenge && runtimeArg) {
+      args.push('--js-runtimes', runtimeArg);
     }
     if (needsJsChallenge && ytDlpCapabilities.supportsRemoteComponents) {
       args.push('--remote-components', 'ejs:github');
@@ -3787,8 +4009,11 @@ async function startServer() {
     title?: string;
     userAgent?: string;
     httpHeaders?: Record<string, string>;
+    strategyId?: YtStrategyId;
     clientUsed?: string;
-    nextStrategyIndex?: number;
+    usedCookies?: boolean;
+    detectedAgeRestricted?: boolean;
+    triedStrategyIds: YtStrategyId[];
     diagLines: string[];
     authDiagLines: string[];
   }
@@ -3796,117 +4021,182 @@ async function startServer() {
   const resolveYtStreamDirect = async (
     url: string,
     options: {
-      startStrategyIndex?: number;
       includeCookiesOnly?: boolean;
+      forceCookiesOnly?: boolean;
+      preferredStrategyId?: string;
+      excludeStrategyIds?: string[];
       shouldAbort?: () => boolean;
       onStepLog?: (msg: string, level?: 'info' | 'error' | 'success') => void;
     } = {}
   ): Promise<YtDirectResolveResult> => {
     const hasCookies = hasValidYtCookies();
-    const fastNoCookieStrategies: Array<{ label: string; includeCookies: boolean; needsJsChallenge: boolean; extraArgs: string[] }> = options.includeCookiesOnly
-      ? []
-      : [
-          { label: 'android (no cookies)', includeCookies: false, needsJsChallenge: false, extraArgs: ['--extractor-args', 'youtube:player_client=android'] },
-          { label: 'android_vr (no cookies)', includeCookies: false, needsJsChallenge: false, extraArgs: ['--extractor-args', 'youtube:player_client=android_vr'] }
-        ];
+    const excludeSet = new Set<string>(options.excludeStrategyIds || []);
+    const cookiesOnly = Boolean(options.includeCookiesOnly || options.forceCookiesOnly);
 
-    const cookieStrategies: Array<{ label: string; includeCookies: boolean; needsJsChallenge: boolean; extraArgs: string[] }> = hasCookies
-      ? [
-          { label: 'tv,web_safari+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=tv,web_safari'] },
-          { label: 'tv+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=tv'] },
-          { label: 'tv,web_creator,mweb+missing_pot+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=tv,web_creator,mweb;formats=missing_pot'] },
-          { label: 'web_creator,mweb,web+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: ['--extractor-args', 'youtube:player_client=web_creator,mweb,web'] },
-          { label: 'default+cookies', includeCookies: true, needsJsChallenge: true, extraArgs: [] }
-        ]
-      : [];
-
-    const fallbackNoCookieStrategies: Array<{ label: string; includeCookies: boolean; needsJsChallenge: boolean; extraArgs: string[] }> = options.includeCookiesOnly
-      ? []
-      : [
-          { label: 'default (no cookies)', includeCookies: false, needsJsChallenge: true, extraArgs: [] }
-        ];
-
-    const strategies = [...fastNoCookieStrategies, ...cookieStrategies, ...fallbackNoCookieStrategies];
-    const startIdx = options.startStrategyIndex ?? 0;
+    const noCookiePool = cookiesOnly ? [] : sortStrategiesByScore(YT_NO_COOKIE_STRATEGIES, options.preferredStrategyId, excludeSet);
+    const cookiePool = hasCookies ? sortStrategiesByScore(YT_COOKIE_STRATEGIES, options.preferredStrategyId, excludeSet) : [];
 
     let bestDiagLines: string[] = [];
     let bestAuthDiagLines: string[] = [];
-    let detectedAgeRestricted = false;
+    let detectedAgeRestricted = cookiesOnly;
+    const triedIds: YtStrategyId[] = [];
 
-    for (let idx = startIdx; idx < strategies.length; idx++) {
-      if (options.shouldAbort?.()) break;
-      const strat = strategies[idx];
-      if (detectedAgeRestricted && !strat.includeCookies) {
-        continue;
-      }
+    const runStrategyList = async (
+      list: YtExtractionStrategy[],
+      phaseName: string,
+      stopOnAdultPrompt: boolean
+    ): Promise<YtDirectResolveResult | null> => {
+      for (let idx = 0; idx < list.length; idx++) {
+        if (options.shouldAbort?.()) break;
+        const strat = list[idx];
+        triedIds.push(strat.id);
 
-      const args = [
-        ...buildYtDlpBaseCliArgs(strat.includeCookies, strat.needsJsChallenge),
-        ...strat.extraArgs,
-        '-f', 'bestaudio*/bestaudio/best/b',
-        '-J',
-        '--no-playlist',
-        '-v',
-        url
-      ];
-      const stepStartMs = Date.now();
-      const stepLabel = `[${idx + 1}/${strategies.length}] ${strat.label}`;
-      console.log(`[YouTube] Direct extraction ${stepLabel}: ${YT_DLP_BIN} ... ${url}`);
-      options.onStepLog?.(`Trying direct extraction ${stepLabel}...`, 'info');
+        const buildArgsForStrat = (forceNodeRuntime: boolean) => [
+          ...buildYtDlpBaseCliArgs(strat.includeCookies, strat.needsJsChallenge, forceNodeRuntime),
+          ...strat.extraArgs,
+          '-f', 'bestaudio*/bestaudio/best/b',
+          '-J',
+          '--no-playlist',
+          '-v',
+          url
+        ];
 
-      const res = await runYtDlpExec(args, 25000);
-      if (options.shouldAbort?.()) break;
+        const stepStartMs = Date.now();
+        const stepLabel = `[${idx + 1}/${list.length} ${phaseName}] ${strat.label}`;
+        console.log(`[YouTube] Direct extraction ${stepLabel}: ${YT_DLP_BIN} ... ${url}`);
+        options.onStepLog?.(`Trying ${stepLabel}...`, 'info');
 
-      const stepElapsedSec = ((Date.now() - stepStartMs) / 1000).toFixed(2);
-      const diag = extractYtDlpDiagLines(res.stderr);
-      if (diag.length > 0) {
-        bestDiagLines = diag;
-        if (strat.includeCookies) {
-          bestAuthDiagLines = diag;
+        let res = await runYtDlpExec(buildArgsForStrat(false), 25000);
+        if (options.shouldAbort?.()) break;
+
+        let diag = extractYtDlpDiagLines(res.stderr);
+        // Automatic Deno -> Node.js runtime fallback if deno process crashes on JS challenge
+        const denoFailed = /Error running deno process|No supported JavaScript runtime/i.test(res.stderr);
+        if (!res.ok && denoFailed && strat.needsJsChallenge && ytDlpCapabilities.nodeFallbackArg && ytPreferNodeFallbackUntil <= Date.now()) {
+          ytPreferNodeFallbackUntil = Date.now() + 30 * 60 * 1000;
+          options.onStepLog?.(`Deno JS challenge failed — switching JS runtime to Node.js and retrying ${strat.label}...`, 'info');
+          res = await runYtDlpExec(buildArgsForStrat(true), 25000);
+          if (options.shouldAbort?.()) break;
+          diag = extractYtDlpDiagLines(res.stderr);
         }
-        if (/Sign in to confirm your age|age-restricted|LOGIN_REQUIRED/i.test(diag.join(' '))) {
+
+        const stepElapsedMs = Date.now() - stepStartMs;
+        const stepElapsedSec = (stepElapsedMs / 1000).toFixed(2);
+        const joinedDiag = diag.join(' ');
+
+        if (diag.length > 0) {
+          bestDiagLines = diag;
+          if (strat.includeCookies) {
+            bestAuthDiagLines = diag;
+          }
+        }
+
+        if (res.ok && res.stdout.trim()) {
+          try {
+            const info = JSON.parse(res.stdout);
+            const streamUrl: string | undefined =
+              info?.url ||
+              info?.requested_formats?.find((f: any) => f?.url && f?.acodec !== 'none')?.url ||
+              info?.requested_formats?.[0]?.url;
+            if (streamUrl) {
+              options.onStepLog?.(`Strategy ${stepLabel} resolved stream in ${stepElapsedSec}s.`, 'success');
+              return {
+                ok: true,
+                streamUrl,
+                title: info?.title,
+                userAgent: info?.http_headers?.['User-Agent'],
+                httpHeaders: info?.http_headers && typeof info.http_headers === 'object' ? info.http_headers : undefined,
+                strategyId: strat.id,
+                clientUsed: strat.label,
+                usedCookies: strat.includeCookies,
+                detectedAgeRestricted,
+                triedStrategyIds: [...excludeSet, ...triedIds] as YtStrategyId[],
+                diagLines: diag,
+                authDiagLines: bestAuthDiagLines
+              };
+            }
+          } catch {}
+        }
+
+        const hitAdultPrompt = isAgeRestrictedDiag(joinedDiag);
+        if (hitAdultPrompt) {
           detectedAgeRestricted = true;
         }
-      }
 
-      if (res.ok && res.stdout.trim()) {
-        try {
-          const info = JSON.parse(res.stdout);
-          const streamUrl: string | undefined =
-            info?.url ||
-            info?.requested_formats?.find((f: any) => f?.url && f?.acodec !== 'none')?.url ||
-            info?.requested_formats?.[0]?.url;
-          if (streamUrl) {
-            options.onStepLog?.(`Strategy ${stepLabel} SUCCEEDED in ${stepElapsedSec}s.`, 'success');
-            return {
-              ok: true,
-              streamUrl,
-              title: info?.title,
-              userAgent: info?.http_headers?.['User-Agent'],
-              httpHeaders: info?.http_headers && typeof info.http_headers === 'object' ? info.http_headers : undefined,
-              clientUsed: strat.label,
-              nextStrategyIndex: idx + 1,
-              diagLines: diag,
-              authDiagLines: bestAuthDiagLines
-            };
+        const errorLine =
+          diag.find((l) => /ERROR:/i.test(l)) ||
+          diag.find((l) => /playability status:|WARNING:/i.test(l)) ||
+          res.errorMsg ||
+          'no stream URL returned';
+        const shortReason = errorLine.length > 160 ? `${errorLine.slice(0, 157)}...` : errorLine;
+        options.onStepLog?.(`Strategy ${stepLabel} failed in ${stepElapsedSec}s (${shortReason})`, 'error');
+
+        if (stopOnAdultPrompt && hitAdultPrompt) {
+          // Do not penalize no-cookie strategy when a video simply requires age verification
+          if (hasCookies) {
+            options.onStepLog?.(`Age-restricted (18+) video detected — switching immediately to cookies strategies...`, 'info');
+          } else {
+            options.onStepLog?.(`Age-restricted (18+) video detected, but no YouTube cookies.txt are configured.`, 'error');
           }
-        } catch {}
-      }
+          break;
+        }
 
-      const errorLine =
-        diag.find((l) => /ERROR:/i.test(l)) ||
-        diag.find((l) => /playability status:|WARNING:/i.test(l)) ||
-        res.errorMsg ||
-        'no stream URL returned';
-      const shortReason = errorLine.length > 160 ? `${errorLine.slice(0, 157)}...` : errorLine;
-      options.onStepLog?.(`Strategy ${stepLabel} failed in ${stepElapsedSec}s (${shortReason})`, 'error');
+        const needsCooldown = /403|needs to be reloaded|Sign in|not a bot|Error running deno/i.test(joinedDiag);
+        recordYtStrategyFailure(strat.id, needsCooldown ? 15 * 60 * 1000 : 0);
+      }
+      return null;
+    };
+
+    if (noCookiePool.length > 0) {
+      const noCookieHit = await runStrategyList(noCookiePool, 'no-cookies', true);
+      if (noCookieHit) return noCookieHit;
+    }
+
+    if (!options.shouldAbort?.() && cookiePool.length > 0) {
+      const cookieHit = await runStrategyList(cookiePool, 'cookies', false);
+      if (cookieHit) return cookieHit;
     }
 
     return {
       ok: false,
+      detectedAgeRestricted,
+      triedStrategyIds: [...excludeSet, ...triedIds] as YtStrategyId[],
       diagLines: bestDiagLines,
       authDiagLines: bestAuthDiagLines
     };
+  };
+
+  const verifyDirectStreamUrl = async (
+    streamUrl: string,
+    userAgent?: string,
+    httpHeaders?: Record<string, string>
+  ): Promise<{ ok: boolean; status?: number }> => {
+    try {
+      const headers: Record<string, string> = { Range: 'bytes=0-0' };
+      if (userAgent) headers['User-Agent'] = userAgent;
+      if (httpHeaders) {
+        for (const [k, v] of Object.entries(httpHeaders)) {
+          const lower = k.toLowerCase();
+          if (v && (lower === 'referer' || lower === 'origin')) {
+            headers[k] = String(v).replace(/[\r\n]+/g, ' ');
+          }
+        }
+      }
+      const resp = await axios.get(streamUrl, {
+        headers,
+        timeout: 4500,
+        responseType: 'arraybuffer',
+        maxRedirects: 3,
+        validateStatus: () => true,
+      });
+      if (resp.status === 401 || resp.status === 403 || resp.status === 410) {
+        return { ok: false, status: resp.status };
+      }
+      return { ok: resp.status >= 200 && resp.status < 400, status: resp.status };
+    } catch {
+      // Network hiccup during probe: allow mpv to attempt playback normally
+      return { ok: true };
+    }
   };
 
   interface YtPrefetchEntry {
@@ -3914,8 +4204,11 @@ async function startServer() {
     streamUrl: string;
     userAgent?: string;
     httpHeaders?: Record<string, string>;
+    strategyId?: YtStrategyId;
     clientUsed?: string;
-    nextStrategyIndex?: number;
+    usedCookies?: boolean;
+    detectedAgeRestricted?: boolean;
+    triedStrategyIds: YtStrategyId[];
     fetchedAt: number;
   }
   const ytPrefetchCache = new Map<string, YtPrefetchEntry>();
@@ -3946,26 +4239,49 @@ async function startServer() {
     ytPrefetchInFlight.add(nextItem.id);
     const targetVideoId = nextItem.id;
     const nextUrl = `https://www.youtube.com/watch?v=${targetVideoId}`;
+    const favMeta = loadYtLibrary().find((i: any) => i.id === targetVideoId);
     console.log(`[YouTube] Pre-fetching stream for next queue item: "${nextItem.title}"`);
-    resolveYtStreamDirect(nextUrl, { startStrategyIndex: 0 })
-      .then((res) => {
-        if (res.ok && res.streamUrl) {
+    (async () => {
+      try {
+        const excludeIds: string[] = [];
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const startedAt = Date.now();
+          const res = await resolveYtStreamDirect(nextUrl, {
+            forceCookiesOnly: Boolean(favMeta?.isAgeRestricted),
+            preferredStrategyId: favMeta?.preferredStrategy,
+            excludeStrategyIds: excludeIds,
+          });
+          if (!res.ok || !res.streamUrl) break;
+
+          const probe = await verifyDirectStreamUrl(res.streamUrl, res.userAgent, res.httpHeaders);
+          if (!probe.ok) {
+            console.warn(`[YouTube] Pre-fetch rejected dead URL (${probe.status}) from ${res.clientUsed} for "${nextItem.title}"`);
+            recordYtStrategyFailure(res.strategyId, 20 * 60 * 1000);
+            if (res.strategyId) excludeIds.push(res.strategyId);
+            continue;
+          }
+
+          recordYtStrategySuccess(res.strategyId, Date.now() - startedAt);
           ytPrefetchCache.set(targetVideoId, {
             videoId: targetVideoId,
             streamUrl: res.streamUrl,
             userAgent: res.userAgent,
             httpHeaders: res.httpHeaders,
+            strategyId: res.strategyId,
             clientUsed: res.clientUsed,
-            nextStrategyIndex: res.nextStrategyIndex,
+            usedCookies: res.usedCookies,
+            detectedAgeRestricted: res.detectedAgeRestricted,
+            triedStrategyIds: res.triedStrategyIds,
             fetchedAt: Date.now(),
           });
           console.log(`[YouTube] Pre-fetched "${nextItem.title}" (${res.clientUsed}).`);
+          break;
         }
-      })
-      .catch(() => {})
-      .finally(() => {
+      } catch {
+      } finally {
         ytPrefetchInFlight.delete(targetVideoId);
-      });
+      }
+    })();
   };
 
   function playYtQueueItem(index: number, startAt?: number) {
@@ -4003,7 +4319,7 @@ async function startServer() {
 
     stopNoise();
     execFile("mpc", ["pause"], () => {});
-    execFile("playerctl", ["-p", "spotifyd", "pause"], () => {});
+    execFile("playerctl", ["-p", "spotifyd", "pause"], { env: getAudioEnv() }, () => {});
 
     const trackClickTimeMs = Date.now();
     const ytTimingLog = (msg: string, level: 'info' | 'error' | 'success' = 'info') => {
@@ -4019,8 +4335,15 @@ async function startServer() {
 
     const url = `https://www.youtube.com/watch?v=${item.id}`;
     const cookiePreview = getYtCookiesInspection();
+    const favoriteMeta = item?.id ? loadYtLibrary().find((libItem: any) => libItem.id === item.id) : undefined;
+    let knownAgeRestricted = Boolean(favoriteMeta?.isAgeRestricted);
+    const favoritePreferredStrategy: string | undefined =
+      typeof favoriteMeta?.preferredStrategy === 'string' && ALL_YT_STRATEGIES.some(s => s.id === favoriteMeta.preferredStrategy)
+        ? favoriteMeta.preferredStrategy
+        : undefined;
+
     ytTimingLog(
-      `Start "${item.title}" | cookies=${Boolean(cookiePreview)} (auth=${Boolean(cookiePreview?.hasAuthCookies)}) | deno=${ytDlpCapabilities.hasDeno} | jsRuntime=${ytDlpJsRuntimeArg || 'default'} | ejs=${ytDlpCapabilities.supportsRemoteComponents}`,
+      `Start "${item.title}" | fav18+=${knownAgeRestricted}${favoritePreferredStrategy ? ` (pref=${favoritePreferredStrategy})` : ''} | cookies=${Boolean(cookiePreview)} (auth=${Boolean(cookiePreview?.hasAuthCookies)}) | deno=${ytDlpCapabilities.hasDeno} | jsRuntime=${ytDlpJsRuntimeArg || 'default'}`,
       'info'
     );
     let preservedAuthDiagLines: string[] = [];
@@ -4033,16 +4356,29 @@ async function startServer() {
         ? `yt-dlp v${ytDlpCapabilities.version}${exitLabel ? ` / mpv code ${exitLabel}` : ''}: ${diagTail}`
         : `Playback failed (ytdl=${YT_DLP_BIN} v${ytDlpCapabilities.version})`;
 
-      if (/Sign in to confirm your age|cookies-from-browser|Sorry, this content is age-restricted|age-restricted and only available on YouTube|LOGIN_REQUIRED/i.test(diagTail)) {
+      const looksAdult = knownAgeRestricted || isAgeRestrictedDiag(diagTail);
+      const looksBot = isBotCheckDiag(diagTail);
+
+      if (looksAdult) {
         if (!cookieCheck) {
-          errDetail = `Video is age-restricted (18+). Upload YouTube cookies.txt in Settings → Audio. (${diagTail})`;
+          errDetail = `Video is age-restricted (18+). Upload YouTube cookies.txt in Settings → Player & Audio. (${diagTail})`;
+          ytStatus.cookieAlertReason = 'missing';
         } else if (!cookieCheck.hasAuthCookies) {
-          errDetail = `Video is age-restricted (18+), but uploaded cookies.txt lacks active YouTube login cookies. Upload fresh cookies in Settings → Audio. (${diagTail})`;
+          errDetail = `Video is age-restricted (18+), but uploaded cookies.txt lacks active YouTube login cookies. Upload fresh cookies in Settings → Player & Audio. (${diagTail})`;
+          ytStatus.cookieAlertReason = 'missing_auth';
         } else {
-          errDetail = `Video is age-restricted (18+) and YouTube rejected the uploaded cookies (likely expired or rotated). Export fresh cookies from an incognito window in Settings → Audio. yt-dlp v${ytDlpCapabilities.version}: ${diagTail}`;
+          errDetail = `Video is age-restricted (18+) and YouTube rejected the uploaded cookies (likely expired or rotated). Export fresh cookies from an incognito window in Settings → Player & Audio. yt-dlp v${ytDlpCapabilities.version}: ${diagTail}`;
+          ytStatus.cookieAlertReason = 'expired';
         }
-      } else if (/Sign in to confirm.*not a bot/i.test(diagTail)) {
-        errDetail = `YouTube requires sign-in (bot check). Refresh cookies.txt in Settings → Audio. (${diagTail})`;
+        ytStatus.cookieAlertVideoTitle = item.title;
+        ytStatus.cookieAlertAt = Date.now();
+        ytStatus.cookieAlertId += 1;
+      } else if (looksBot) {
+        errDetail = `YouTube requires sign-in (bot check). Refresh cookies.txt in Settings → Player & Audio. (${diagTail})`;
+        ytStatus.cookieAlertReason = !cookieCheck ? 'missing' : !cookieCheck.hasAuthCookies ? 'missing_auth' : 'expired';
+        ytStatus.cookieAlertVideoTitle = item.title;
+        ytStatus.cookieAlertAt = Date.now();
+        ytStatus.cookieAlertId += 1;
       }
 
       ytStatus.isPlaying = false;
@@ -4059,7 +4395,8 @@ async function startServer() {
         usedDirectFallback: boolean;
         useCookies?: boolean;
         triedNoCookieYtdl?: boolean;
-        nextStrategyIndex?: number;
+        strategyId?: YtStrategyId;
+        triedStrategyIds?: YtStrategyId[];
         userAgent?: string;
         httpHeaders?: Record<string, string>;
         clientUsed?: string;
@@ -4213,16 +4550,20 @@ async function startServer() {
               return;
             }
 
-            // 2) Otherwise step through direct yt-dlp client extraction strategies sequentially
-            const nextIdx = opts.usedDirectFallback ? (opts.nextStrategyIndex ?? 999) : 0;
+            // 2) Record mpv playback failure (e.g. HTTP 403 Forbidden) with cooldown and step through remaining strategies
+            if (opts.strategyId) {
+              recordYtStrategyFailure(opts.strategyId, 20 * 60 * 1000);
+            }
             if (!opts.usedDirectFallback) {
-              ytTimingLog(`ytdl_hook failed; falling back to sequential direct yt-dlp extraction...`, 'info');
+              ytTimingLog(`ytdl_hook failed; falling back to adaptive direct yt-dlp extraction...`, 'info');
             } else {
-              ytTimingLog(`Direct stream (${opts.clientUsed}) failed in mpv; trying next strategy...`, 'info');
+              ytTimingLog(`Direct stream (${opts.clientUsed}) failed in mpv (marked cooldown); trying next strategy...`, 'info');
             }
 
             const fallback = await resolveYtStreamDirect(url, {
-              startStrategyIndex: nextIdx,
+              forceCookiesOnly: knownAgeRestricted,
+              preferredStrategyId: favoritePreferredStrategy,
+              excludeStrategyIds: opts.triedStrategyIds || (opts.strategyId ? [opts.strategyId] : []),
               shouldAbort: () => ytPlayToken !== myPlayToken,
               onStepLog: (stepMsg, stepLevel) => {
                 if (ytPlayToken === myPlayToken) {
@@ -4231,6 +4572,9 @@ async function startServer() {
               }
             });
             if (ytPlayToken !== myPlayToken) return;
+            if (fallback.detectedAgeRestricted) {
+              knownAgeRestricted = true;
+            }
             if (fallback.authDiagLines.length > 0) {
               preservedAuthDiagLines = fallback.authDiagLines;
             }
@@ -4238,7 +4582,9 @@ async function startServer() {
             if (fallback.ok && fallback.streamUrl) {
               spawnMpvAttempt(fallback.streamUrl, {
                 usedDirectFallback: true,
-                nextStrategyIndex: fallback.nextStrategyIndex,
+                useCookies: fallback.usedCookies,
+                strategyId: fallback.strategyId,
+                triedStrategyIds: fallback.triedStrategyIds,
                 userAgent: fallback.userAgent,
                 httpHeaders: fallback.httpHeaders,
                 clientUsed: fallback.clientUsed
@@ -4363,6 +4709,20 @@ async function startServer() {
                         hasPlayedAudio = true;
                         const mpvSec = ((Date.now() - attemptSpawnTime) / 1000).toFixed(2);
                         ytTimingLog(`FIRST AUDIO active (${attemptModeLabel}, +${mpvSec}s)`, 'success');
+                        if (opts.strategyId) {
+                          recordYtStrategySuccess(opts.strategyId, Date.now() - trackClickTimeMs);
+                          const effectiveAgeRestricted = knownAgeRestricted || Boolean(opts.useCookies);
+                          if (item?.id) {
+                            ytLastTrackOutcome.set(item.id, {
+                              isAgeRestricted: effectiveAgeRestricted,
+                              preferredStrategy: opts.strategyId,
+                            });
+                            updateYtFavoriteMetadata(item.id, {
+                              isAgeRestricted: effectiveAgeRestricted,
+                              preferredStrategy: opts.strategyId,
+                            });
+                          }
+                        }
                       }
                       recordCurrentYtProgress(false);
                       const effectiveDur = ytStatus.duration || item.duration || 0;
@@ -4416,10 +4776,15 @@ async function startServer() {
     const prefetched = item?.id ? ytPrefetchCache.get(item.id) : undefined;
     if (prefetched && Date.now() - prefetched.fetchedAt < YT_PREFETCH_TTL_MS) {
       ytPrefetchCache.delete(item.id);
+      if (prefetched.detectedAgeRestricted) {
+        knownAgeRestricted = true;
+      }
       ytTimingLog(`Using pre-fetched stream (${prefetched.clientUsed || 'yt-dlp'}) — instant start!`, 'success');
       spawnMpvAttempt(prefetched.streamUrl, {
         usedDirectFallback: true,
-        nextStrategyIndex: prefetched.nextStrategyIndex,
+        useCookies: prefetched.usedCookies,
+        strategyId: prefetched.strategyId,
+        triedStrategyIds: prefetched.triedStrategyIds,
         userAgent: prefetched.userAgent,
         httpHeaders: prefetched.httpHeaders,
         clientUsed: prefetched.clientUsed,
@@ -4427,11 +4792,11 @@ async function startServer() {
       return;
     }
 
-    // Start directly with fastest reliable clients (android -> android_vr -> cookies -> default)
-    // instead of burning ~41s on hopeless web ytdl_hook 403 retries first
+    // Start with adaptive no-cookies-first extraction (or cookie strategies directly for known 18+ favorites)
     (async () => {
       const initial = await resolveYtStreamDirect(url, {
-        startStrategyIndex: 0,
+        forceCookiesOnly: knownAgeRestricted,
+        preferredStrategyId: favoritePreferredStrategy,
         shouldAbort: () => ytPlayToken !== myPlayToken,
         onStepLog: (stepMsg, stepLevel) => {
           if (ytPlayToken === myPlayToken) {
@@ -4440,6 +4805,9 @@ async function startServer() {
         }
       });
       if (ytPlayToken !== myPlayToken) return;
+      if (initial.detectedAgeRestricted) {
+        knownAgeRestricted = true;
+      }
       if (initial.authDiagLines.length > 0) {
         preservedAuthDiagLines = initial.authDiagLines;
       }
@@ -4447,7 +4815,9 @@ async function startServer() {
       if (initial.ok && initial.streamUrl) {
         spawnMpvAttempt(initial.streamUrl, {
           usedDirectFallback: true,
-          nextStrategyIndex: initial.nextStrategyIndex,
+          useCookies: initial.usedCookies,
+          strategyId: initial.strategyId,
+          triedStrategyIds: initial.triedStrategyIds,
           userAgent: initial.userAgent,
           httpHeaders: initial.httpHeaders,
           clientUsed: initial.clientUsed
@@ -4593,6 +4963,7 @@ async function startServer() {
         fs.mkdirSync(USER_DATA_DIR, { recursive: true, mode: 0o700 });
       }
       fs.writeFileSync(YT_COOKIES_FILE, normalized, { encoding: 'utf-8', mode: 0o600 });
+      resetYtCookieStrategyCooldowns();
       const stats = fs.statSync(YT_COOKIES_FILE);
       console.log(`[YouTube] Saved cookies.txt (${inspection.lineCount} entries, auth=${inspection.hasAuthCookies}, active=${inspection.activeAuthNames.join(',') || 'none'})`);
       res.json({
@@ -4697,8 +5068,16 @@ async function startServer() {
   app.post("/api/youtube/library", (req, res) => {
     const item = req.body;
     const lib = loadYtLibrary();
-    if (!lib.some((i: any) => i.id === item.id)) {
-      lib.push(item);
+    if (item?.id && !lib.some((i: any) => i.id === item.id)) {
+      const outcome = ytLastTrackOutcome.get(item.id);
+      const enrichedItem = outcome
+        ? {
+            ...item,
+            ...(outcome.isAgeRestricted ? { isAgeRestricted: true } : {}),
+            ...(outcome.preferredStrategy ? { preferredStrategy: outcome.preferredStrategy } : {}),
+          }
+        : item;
+      lib.push(enrichedItem);
       saveYtLibrary(lib);
     }
     updateYtStatusFromLibrary();
@@ -5986,8 +6365,9 @@ ${linksBlock}
       return fallback;
     }
     try {
+      const audioEnv = getAudioEnv();
       const spotifyStatusStdout = await new Promise<string>((resolve, reject) => {
-        execFile('playerctl', ['-p', 'spotifyd', 'status'], { timeout: 2000 }, (err, stdout) => {
+        execFile('playerctl', ['-p', 'spotifyd', 'status'], { env: audioEnv, timeout: 2000 }, (err, stdout) => {
           if (err) reject(err);
           else resolve(stdout || "");
         });
@@ -6002,7 +6382,7 @@ ${linksBlock}
       }
 
       const posStdout = await new Promise<string>((resolve) => {
-        execFile('playerctl', ['-p', 'spotifyd', 'position'], { timeout: 2000 }, (_err, stdout) => resolve(stdout || ""));
+        execFile('playerctl', ['-p', 'spotifyd', 'position'], { env: audioEnv, timeout: 2000 }, (_err, stdout) => resolve(stdout || ""));
       });
       const position = posStdout ? (parseFloat(posStdout.trim()) || 0) : 0;
 
@@ -6016,9 +6396,9 @@ ${linksBlock}
       if (needsStaticRefresh) {
         const formatStr = "{{title}}|||{{artist}}|||{{album}}|||{{mpris:artUrl}}|||{{mpris:length}}";
         const [metaStdout, shuffleStdout, loopStdout] = await Promise.all([
-          new Promise<string>((resolve) => execFile('playerctl', ['-p', 'spotifyd', 'metadata', '-f', formatStr], { timeout: 2000 }, (_e, out) => resolve(out || ""))),
-          new Promise<string>((resolve) => execFile('playerctl', ['-p', 'spotifyd', 'shuffle'], { timeout: 2000 }, (_e, out) => resolve(out || ""))),
-          new Promise<string>((resolve) => execFile('playerctl', ['-p', 'spotifyd', 'loop'], { timeout: 2000 }, (_e, out) => resolve(out || "")))
+          new Promise<string>((resolve) => execFile('playerctl', ['-p', 'spotifyd', 'metadata', '-f', formatStr], { env: audioEnv, timeout: 2000 }, (_e, out) => resolve(out || ""))),
+          new Promise<string>((resolve) => execFile('playerctl', ['-p', 'spotifyd', 'shuffle'], { env: audioEnv, timeout: 2000 }, (_e, out) => resolve(out || ""))),
+          new Promise<string>((resolve) => execFile('playerctl', ['-p', 'spotifyd', 'loop'], { env: audioEnv, timeout: 2000 }, (_e, out) => resolve(out || "")))
         ]);
         const parts = metaStdout.trim().split("|||");
         const [title, artist, album, artUrl, lengthStr] = parts;
@@ -6129,7 +6509,7 @@ ${linksBlock}
         console.log(`[Bluetooth] Device "${prevActiveDeviceName}" disconnected (output switched to Dummy Output). Pausing playback.`);
         pushBtEvent(`[Bluetooth] Device "${prevActiveDeviceName}" disconnected – pausing playback.`, 'info');
         execFile('mpc', ['pause'], () => {});
-        execFile('playerctl', ['-p', 'spotifyd', 'pause'], () => {});
+        execFile('playerctl', ['-p', 'spotifyd', 'pause'], { env: getAudioEnv() }, () => {});
         if (ytStatus.isPlaying || ytProcess) {
           recordCurrentYtProgress(true);
           sendMpvCommand(["set_property", "pause", true]);

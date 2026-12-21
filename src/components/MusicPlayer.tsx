@@ -1212,6 +1212,12 @@ export default function MusicPlayer({
     fetchYtLibrary();
   }, []);
 
+  useEffect(() => {
+    if (activeTab === 'youtube' && (ytView === 'library' || ytStatus.isActive)) {
+      fetchYtLibrary();
+    }
+  }, [activeTab, ytView, ytStatus.isActive, ytStatus.title]);
+
   const ActiveDeviceBadge = () => {
     if (!activeDevice || activeDevice.name === "Dummy Output") {
       return (
@@ -2749,8 +2755,18 @@ export default function MusicPlayer({
                     {ytLibrary.map((item) => (
                       <div key={item.id} className="flex flex-col p-3 bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-slate-100 dark:border-slate-700">
                         <div className="flex items-start justify-between mb-2">
-                          <div className="truncate pr-4">
-                            <p className="font-medium text-slate-800 dark:text-slate-200 truncate">{item.title}</p>
+                          <div className="min-w-0 flex-1 pr-4">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <p className="font-medium text-slate-800 dark:text-slate-200 truncate">{item.title}</p>
+                              {item.isAgeRestricted && (
+                                <span
+                                  className="shrink-0 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300 border border-amber-200 dark:border-amber-700/60"
+                                  title={item.preferredStrategy || '18+'}
+                                >
+                                  {t('music.ytAgeRestrictedBadge')}
+                                </span>
+                              )}
+                            </div>
                             <p className="text-sm text-slate-500 dark:text-slate-400 truncate">
                               {item.channel} • {formatTime(item.duration)}
                               {ytProgress[item.id]?.position >= 10 && (

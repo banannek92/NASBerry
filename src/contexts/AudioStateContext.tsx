@@ -34,6 +34,10 @@ export interface YtStatusState {
   isSaved: boolean;
   lastError?: string;
   errorId?: number;
+  cookieAlertId?: number;
+  cookieAlertReason?: 'expired' | 'missing' | 'missing_auth';
+  cookieAlertVideoTitle?: string;
+  cookieAlertAt?: number;
 }
 
 export interface YtProgressItem {
@@ -134,16 +138,24 @@ const parseMpcTimeStr = (t: string): number => {
   return parseInt(parts[0], 10) * 60 + parseInt(parts[1], 10);
 };
 
+export interface YtCookieAlertPayload {
+  id: number;
+  reason: 'expired' | 'missing' | 'missing_auth';
+  videoTitle: string;
+}
+
 interface AudioStateProviderProps {
   children: React.ReactNode;
   onServerEvents?: (events: Array<{ id: number; message: string; type?: 'info' | 'error' | 'success' }>) => void;
   onLogMessage?: (message: string, type?: 'info' | 'error' | 'success') => void;
+  onYtCookieAlert?: (alert: YtCookieAlertPayload) => void;
 }
 
 export const AudioStateProvider: React.FC<AudioStateProviderProps> = ({
   children,
   onServerEvents,
   onLogMessage,
+  onYtCookieAlert,
 }) => {
   const { t } = useLanguage();
   const tRef = useRef(t);
@@ -192,6 +204,7 @@ export const AudioStateProvider: React.FC<AudioStateProviderProps> = ({
     isSaved: false,
     lastError: '',
     errorId: 0,
+    cookieAlertId: 0,
   });
 
   const [ytQueue, setYtQueue] = useState<any[]>([]);
@@ -213,7 +226,10 @@ export const AudioStateProvider: React.FC<AudioStateProviderProps> = ({
   onServerEventsRef.current = onServerEvents;
   const onLogMessageRef = useRef(onLogMessage);
   onLogMessageRef.current = onLogMessage;
+  const onYtCookieAlertRef = useRef(onYtCookieAlert);
+  onYtCookieAlertRef.current = onYtCookieAlert;
   const lastLoggedYtErrorIdRef = useRef(0);
+  const lastYtCookieAlertIdRef = useRef(0);
   const lastBtEventIdRef = useRef(0);
 
   const applyMpcStatusString = useCallback((raw: string) => {
@@ -406,6 +422,22 @@ export const AudioStateProvider: React.FC<AudioStateProviderProps> = ({
               lastLoggedYtErrorIdRef.current = state.ytStatus.errorId;
               if (state.ytStatus.lastError && onLogMessageRef.current) {
                 onLogMessageRef.current(tRef.current('audio.ytErrorLog', { error: state.ytStatus.lastError }), 'error');
+              }
+            }
+            if (
+              state.ytStatus.cookieAlertId &&
+              state.ytStatus.cookieAlertId > lastYtCookieAlertIdRef.current
+            ) {
+              lastYtCookieAlertIdRef.current = state.ytStatus.cookieAlertId;
+              const isFresh =
+                !state.ytStatus.cookieAlertAt ||
+                Date.now() - state.ytStatus.cookieAlertAt < 30000;
+              if (isFresh && onYtCookieAlertRef.current) {
+                onYtCookieAlertRef.current({
+                  id: state.ytStatus.cookieAlertId,
+                  reason: state.ytStatus.cookieAlertReason || 'expired',
+                  videoTitle: state.ytStatus.cookieAlertVideoTitle || 'YouTube',
+                });
               }
             }
           }
