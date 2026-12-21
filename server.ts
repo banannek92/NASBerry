@@ -20,7 +20,10 @@ import net from 'net';
 import ytDlp from "youtube-dl-exec";
 import dbus from "dbus-next";
 import { createRequire } from 'module';
+import { fileURLToPath } from 'url';
 import { EQ_BANDS, EQ_PRESETS, type EqSettings, type EqRuntimeStatus, normalizeEqBands } from "./src/equalizerPresets.ts";
+
+const APP_ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 /**
  * NASBerry Backend Server
@@ -1166,7 +1169,18 @@ async function startServer() {
         return res.status(400).json({ error: "Update script path is not configured" });
       }
 
-      const resolvedScriptPath = path.resolve(process.cwd(), rawScriptPath);
+      const expandedScriptPath = rawScriptPath.startsWith('~/')
+        ? path.join(os.homedir(), rawScriptPath.slice(2))
+        : rawScriptPath === '~'
+        ? os.homedir()
+        : rawScriptPath;
+      const primaryResolved = path.isAbsolute(expandedScriptPath)
+        ? expandedScriptPath
+        : path.resolve(APP_ROOT_DIR, expandedScriptPath);
+      const cwdResolved = path.isAbsolute(expandedScriptPath)
+        ? primaryResolved
+        : path.resolve(process.cwd(), expandedScriptPath);
+      const resolvedScriptPath = fs.existsSync(primaryResolved) ? primaryResolved : cwdResolved;
       if (!fs.existsSync(resolvedScriptPath)) {
         return res.status(400).json({ error: `Update script not found at: ${resolvedScriptPath}` });
       }
