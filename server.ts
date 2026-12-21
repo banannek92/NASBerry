@@ -3051,21 +3051,25 @@ async function startServer() {
         '/usr/local/bin/deno',
         '/usr/bin/deno'
       ];
-      hasDeno = denoCandidates.some(p => fs.existsSync(p));
+      const denoPath = denoCandidates.find(p => fs.existsSync(p)) || null;
+      hasDeno = Boolean(denoPath);
 
       const nodeMajor = parseInt(process.versions.node.split('.')[0], 10);
       if (supportsJsRuntimes && nodeMajor >= 20 && fs.existsSync(process.execPath) && !process.execPath.includes(',')) {
-        nodeFallbackArg = `node:${process.execPath}`;
-        if (!hasDeno) {
-          jsRuntimeArg = nodeFallbackArg;
+        // Benchmarked faster than Deno on ARM64 Raspberry Pi 5 (~4.6s vs ~5.3s) and avoids Deno crash issues
+        jsRuntimeArg = `node:${process.execPath}`;
+        if (denoPath && !denoPath.includes(',')) {
+          nodeFallbackArg = `deno:${denoPath}`;
         }
+      } else if (supportsJsRuntimes && hasDeno) {
+        jsRuntimeArg = denoPath && !denoPath.includes(',') ? `deno:${denoPath}` : 'deno';
       }
     } catch {}
     return { version, supportsJsRuntimes, supportsRemoteComponents, hasDeno, jsRuntimeArg, nodeFallbackArg };
   })();
   const ytDlpJsRuntimeArg = ytDlpCapabilities.jsRuntimeArg;
-  let ytPreferNodeFallbackUntil = 0;
-  console.log(`[YouTube] yt-dlp v${ytDlpCapabilities.version} | deno=${ytDlpCapabilities.hasDeno} | jsRuntime=${ytDlpJsRuntimeArg || 'default'} | remoteComponents=${ytDlpCapabilities.supportsRemoteComponents}`);
+  let ytPreferAltJsRuntimeUntil = 0;
+  console.log(`[YouTube] yt-dlp v${ytDlpCapabilities.version} | deno=${ytDlpCapabilities.hasDeno} | jsRuntime=${ytDlpJsRuntimeArg || 'default'} | altRuntime=${ytDlpCapabilities.nodeFallbackArg || 'none'} | remoteComponents=${ytDlpCapabilities.supportsRemoteComponents}`);
 
   let ytProcess: ChildProcess | null = null;
   let ytPlayToken = 0;
@@ -4034,9 +4038,9 @@ async function startServer() {
     if (includeCookies && hasValidYtCookies()) {
       args.push('--cookies', YT_COOKIES_FILE);
     }
-    const useNodeFallback =
-      forceNodeRuntime || (ytPreferNodeFallbackUntil > Date.now() && Boolean(ytDlpCapabilities.nodeFallbackArg));
-    const runtimeArg = useNodeFallback ? ytDlpCapabilities.nodeFallbackArg : ytDlpJsRuntimeArg;
+    const useAltRuntime =
+      forceNodeRuntime || (ytPreferAltJsRuntimeUntil > Date.now() && Boolean(ytDlpCapabilities.nodeFallbackArg));
+    const runtimeArg = useAltRuntime ? ytDlpCapabilities.nodeFallbackArg : ytDlpJsRuntimeArg;
     if (needsJsChallenge && runtimeArg) {
       args.push('--js-runtimes', runtimeArg);
     }
@@ -4141,11 +4145,11 @@ async function startServer() {
         if (options.shouldAbort?.()) break;
 
         let diag = extractYtDlpDiagLines(res.stderr);
-        // Automatic Deno -> Node.js runtime fallback if deno process crashes on JS challenge
-        const denoFailed = /Error running deno process|No supported JavaScript runtime/i.test(res.stderr);
-        if (!res.ok && denoFailed && strat.needsJsChallenge && ytDlpCapabilities.nodeFallbackArg && ytPreferNodeFallbackUntil <= Date.now()) {
-          ytPreferNodeFallbackUntil = Date.now() + 30 * 60 * 1000;
-          options.onStepLog?.(`Deno JS challenge failed — switching JS runtime to Node.js and retrying ${strat.label}...`, 'info');
+        // Automatic JS runtime fallback (Node.js <-> Deno) if the primary JS runtime fails on challenge solving
+        const jsRuntimeFailed = /Error running (?:deno|node) process|No supported JavaScript runtime/i.test(res.stderr);
+        if (!res.ok && jsRuntimeFailed && strat.needsJsChallenge && ytDlpCapabilities.nodeFallbackArg && ytPreferAltJsRuntimeUntil <= Date.now()) {
+          ytPreferAltJsRuntimeUntil = Date.now() + 30 * 60 * 1000;
+          options.onStepLog?.(`Primary JS runtime failed — switching to ${ytDlpCapabilities.nodeFallbackArg} and retrying ${strat.label}...`, 'info');
           res = await runYtDlpExec(buildArgsForStrat(true), 25000);
           if (options.shouldAbort?.()) break;
           diag = extractYtDlpDiagLines(res.stderr);
@@ -4314,6 +4318,9 @@ async function startServer() {
   const ytPrefetchCache = new Map<string, YtPrefetchEntry>();
   const ytPrefetchInFlight = new Set<string>();
   const YT_PREFETCH_TTL_MS = 4 * 60 * 1000;
+  // Short-term cache of proven-playable stream URLs (populated on FIRST AUDIO, evicted on mpv failure)
+  const ytRecentStreamCache = new Map<string, YtPrefetchEntry>();
+  const YT_RECENT_STREAM_TTL_MS = 10 * 60 * 1000;
 
   const getNextAutoPlayYtItem = () => {
     if (ytStatus.isShuffle || ytStatus.repeatState === 2 || ytQueue.length === 0 || ytCurrentIndex < 0) {
@@ -4658,7 +4665,10 @@ async function startServer() {
               return;
             }
 
-            // 2) Record mpv playback failure (e.g. HTTP 403 Forbidden) with cooldown and step through remaining strategies
+            // 2) Evict any cached stream URL and record mpv playback failure (e.g. HTTP 403 Forbidden) with cooldown
+            if (item?.id) {
+              ytRecentStreamCache.delete(item.id);
+            }
             if (opts.strategyId) {
               recordYtStrategyFailure(opts.strategyId, 20 * 60 * 1000);
             }
@@ -4829,6 +4839,26 @@ async function startServer() {
                               isAgeRestricted: effectiveAgeRestricted,
                               preferredStrategy: opts.strategyId,
                             });
+                            if (opts.usedDirectFallback && /^https?:\/\//i.test(targetUrl)) {
+                              ytRecentStreamCache.delete(item.id);
+                              ytRecentStreamCache.set(item.id, {
+                                videoId: item.id,
+                                streamUrl: targetUrl,
+                                userAgent: opts.userAgent,
+                                httpHeaders: opts.httpHeaders,
+                                strategyId: opts.strategyId,
+                                clientUsed: opts.clientUsed,
+                                usedCookies: opts.useCookies,
+                                detectedAgeRestricted: effectiveAgeRestricted,
+                                triedStrategyIds: opts.triedStrategyIds || [opts.strategyId],
+                                fetchedAt: Date.now(),
+                              });
+                              while (ytRecentStreamCache.size > 20) {
+                                const oldestKey = ytRecentStreamCache.keys().next().value;
+                                if (!oldestKey) break;
+                                ytRecentStreamCache.delete(oldestKey);
+                              }
+                            }
                           }
                         }
                       }
@@ -4880,22 +4910,31 @@ async function startServer() {
     }
     cleanupYtIpc();
 
-    // Check pre-fetched next-item stream first for instant queue transitions
+    // Check pre-fetched next-item stream (or recently verified stream URL) first for instant start
     const prefetched = item?.id ? ytPrefetchCache.get(item.id) : undefined;
-    if (prefetched && Date.now() - prefetched.fetchedAt < YT_PREFETCH_TTL_MS) {
-      ytPrefetchCache.delete(item.id);
-      if (prefetched.detectedAgeRestricted) {
+    const recentCached = item?.id ? ytRecentStreamCache.get(item.id) : undefined;
+    const cachedHit =
+      prefetched && Date.now() - prefetched.fetchedAt < YT_PREFETCH_TTL_MS
+        ? { entry: prefetched, source: 'pre-fetched' as const }
+        : recentCached && Date.now() - recentCached.fetchedAt < YT_RECENT_STREAM_TTL_MS
+        ? { entry: recentCached, source: 'cached' as const }
+        : null;
+    if (cachedHit) {
+      if (cachedHit.source === 'pre-fetched' && item?.id) {
+        ytPrefetchCache.delete(item.id);
+      }
+      if (cachedHit.entry.detectedAgeRestricted) {
         knownAgeRestricted = true;
       }
-      ytTimingLog(`Using pre-fetched stream (${prefetched.clientUsed || 'yt-dlp'}) — instant start!`, 'success');
-      spawnMpvAttempt(prefetched.streamUrl, {
+      ytTimingLog(`Using ${cachedHit.source} stream (${cachedHit.entry.clientUsed || 'yt-dlp'}) — instant start!`, 'success');
+      spawnMpvAttempt(cachedHit.entry.streamUrl, {
         usedDirectFallback: true,
-        useCookies: prefetched.usedCookies,
-        strategyId: prefetched.strategyId,
-        triedStrategyIds: prefetched.triedStrategyIds,
-        userAgent: prefetched.userAgent,
-        httpHeaders: prefetched.httpHeaders,
-        clientUsed: prefetched.clientUsed,
+        useCookies: cachedHit.entry.usedCookies,
+        strategyId: cachedHit.entry.strategyId,
+        triedStrategyIds: cachedHit.entry.triedStrategyIds,
+        userAgent: cachedHit.entry.userAgent,
+        httpHeaders: cachedHit.entry.httpHeaders,
+        clientUsed: cachedHit.entry.clientUsed,
       });
       return;
     }
