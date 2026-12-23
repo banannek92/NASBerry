@@ -1,10 +1,11 @@
 /**
  * Application version metadata and release changelog displayed in Settings -> System.
  */
-export const APP_VERSION = "1.27.0";
-export const APP_BUILD_DATE = "2026-12-23 13:48:00";
+export const APP_VERSION = "1.27.1";
+export const APP_BUILD_DATE = "2026-12-23 19:25:21";
 export const APP_AUTHOR = "NASBerry";
 export const APP_CHANGELOG = [
+  "1.27.1 - Fixed YouTube individual link list import failing on all links (removed forced android player_client without PO token; switched to fast public YouTube oEmbed lookup with yt-dlp --ignore-no-formats-error + JS runtime fallback), added Debug Log & server error reporting for imports, and hid 0:00 duration placeholder on tracks imported without duration",
   "1.27.0 - Expanded YouTube Favorite Playlists: multi-playlist membership checkmarks per video (with 'Also in' indicator & Remove from all), Shuffle Play button, drag-and-drop and arrow reordering for both playlist tabs and tracks, in-playlist search filter, custom tab colors and emoji icons, configurable auto-save timeout in Settings -> Player & Audio, and Import modal supporting both YouTube playlist URLs (up to 200 items) and pasted/.txt lists of individual video links separated by any whitespace or delimiter (up to 100 items)",
   "1.26.0 - Added browser-tab-style YouTube Favorite Playlists (~/.nasberry/youtube_playlists.json) with auto-migration of existing favorites, inline tab rename, + creation button, enqueue-whole-playlist & play-all controls, per-track move/remove actions, and a save-to-playlist popup with pre-selected last used folder, 4s auto-save countdown, and inline new playlist creation that pauses auto-save",
   "1.25.5 - Triggered YouTube next-track pre-fetch immediately when a track enters the next-up queue slot (instead of waiting until 28s before the current song ends) so manual skips are faster",

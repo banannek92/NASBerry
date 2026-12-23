@@ -1429,8 +1429,10 @@ export default function MusicPlayer({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        const errMsg = data.error || t('music.ytImportErrorGeneric');
+        if (addToLog) addToLog(`[YouTube] Import failed: ${errMsg}${data.details ? ` (${data.details})` : ''}`, 'error');
         setYtImportModal((prev) =>
-          prev ? { ...prev, loading: false, error: data.error || t('music.ytImportErrorGeneric') } : prev
+          prev ? { ...prev, loading: false, error: errMsg } : prev
         );
         return;
       }
@@ -1439,6 +1441,12 @@ export default function MusicPlayer({
       const skipped = data.skippedCount ?? 0;
       const failed = data.failedCount ?? 0;
       const targetName = data.targetPlaylistName || '';
+      if (addToLog) {
+        addToLog(
+          `[YouTube] Imported ${added} video(s) into "${targetName}" (${skipped} skipped, ${failed} failed)`,
+          failed > 0 && added === 0 ? 'error' : 'success'
+        );
+      }
       showToast(
         failed > 0
           ? t('music.ytImportDoneWithFailed', { added, name: targetName, skipped, failed })
@@ -1447,8 +1455,10 @@ export default function MusicPlayer({
       );
       setYtImportModal(null);
     } catch (err: any) {
+      const errMsg = err?.message || t('music.ytImportErrorGeneric');
+      if (addToLog) addToLog(`[YouTube] Import network error: ${errMsg}`, 'error');
       setYtImportModal((prev) =>
-        prev ? { ...prev, loading: false, error: err?.message || t('music.ytImportErrorGeneric') } : prev
+        prev ? { ...prev, loading: false, error: errMsg } : prev
       );
     }
   };
@@ -3596,7 +3606,8 @@ export default function MusicPlayer({
                                     )}
                                   </div>
                                   <p className="text-sm text-slate-500 dark:text-slate-400 truncate">
-                                    {item.channel} · {formatTime(item.duration)}
+                                    {item.channel}
+                                    {item.duration > 0 && ` · ${formatTime(item.duration)}`}
                                     {ytProgress[item.id]?.position >= 10 && (
                                       <span className="ml-2 text-amber-600 dark:text-amber-400 font-medium">
                                         · {t('music.ytWatched', { time: formatTime(Math.floor(ytProgress[item.id].position)) })}

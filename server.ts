@@ -5480,38 +5480,86 @@ async function startServer() {
     return YT_PLAYLIST_ID_RE.test(listParam) ? listParam : null;
   }
 
-  function fetchYtVideoMetadataById(videoId: string): Promise<{ id: string; title: string; channel: string; duration: number } | null> {
-    if (!YT_VIDEO_ID_RE.test(videoId)) return Promise.resolve(null);
+  async function fetchYtOEmbedMetadata(videoId: string): Promise<{ id: string; title: string; channel: string; duration: number } | null> {
+    if (!YT_VIDEO_ID_RE.test(videoId)) return null;
+    const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(oembedUrl, {
+        signal: controller.signal,
+        headers: { 'Accept': 'application/json' },
+      });
+      if (!res.ok) {
+        return null;
+      }
+      const data: any = await res.json();
+      const title = typeof data?.title === 'string' ? data.title.trim() : '';
+      if (!title) return null;
+      return {
+        id: videoId,
+        title,
+        channel: typeof data?.author_name === 'string' && data.author_name.trim() ? data.author_name.trim() : 'Unknown',
+        duration: 0,
+      };
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function fetchYtVideoMetadataById(
+    videoId: string
+  ): Promise<{ meta: { id: string; title: string; channel: string; duration: number } | null; error?: string }> {
+    if (!YT_VIDEO_ID_RE.test(videoId)) {
+      return { meta: null, error: 'Invalid video ID' };
+    }
+
+    // 1. Fast path: public YouTube oEmbed API (no JS challenge, no PO token, ~150ms per video)
+    const oembedMeta = await fetchYtOEmbedMetadata(videoId);
+    if (oembedMeta) {
+      return { meta: oembedMeta };
+    }
+
+    // 2. Fallback: yt-dlp with --ignore-no-formats-error so metadata succeeds even when streams fail
     const safeUrl = `https://www.youtube.com/watch?v=${videoId}`;
-    const args = [
+    const args: string[] = [
       '--dump-json',
       '--no-playlist',
       '--skip-download',
+      '--ignore-no-formats-error',
       '--no-warnings',
-      '--extractor-args',
-      'youtube:player_client=android',
-      '--',
-      safeUrl,
     ];
+    if (ytDlpCapabilities.supportsJsRuntimes && ytDlpJsRuntimeArg) {
+      args.push('--js-runtimes', ytDlpJsRuntimeArg);
+    }
+    args.push('--', safeUrl);
+
     return new Promise((resolve) => {
-      execFile(YT_DLP_BIN, args, { env: getAudioEnv(), timeout: 18000, maxBuffer: 1024 * 1024 * 4 }, (error, stdout) => {
-        if (error || !stdout) {
-          return resolve(null);
+      execFile(YT_DLP_BIN, args, { env: getAudioEnv(), timeout: 20000, maxBuffer: 1024 * 1024 * 4 }, (error, stdout, stderr) => {
+        if (stdout) {
+          try {
+            const line = stdout.split('\n').find((l) => l.trim().startsWith('{'));
+            if (line) {
+              const v = JSON.parse(line);
+              if (v?.id && v?.title) {
+                return resolve({
+                  meta: {
+                    id: YT_VIDEO_ID_RE.test(String(v.id)) ? String(v.id) : videoId,
+                    title: String(v.title).trim(),
+                    channel: String(v.uploader || v.channel || 'Unknown').trim(),
+                    duration: Number.isFinite(Number(v.duration)) ? Math.max(0, Math.round(Number(v.duration))) : 0,
+                  },
+                });
+              }
+            }
+          } catch {}
         }
-        try {
-          const line = stdout.split('\n').find((l) => l.trim().startsWith('{'));
-          if (!line) return resolve(null);
-          const v = JSON.parse(line);
-          if (!v?.id || !v?.title) return resolve(null);
-          resolve({
-            id: YT_VIDEO_ID_RE.test(String(v.id)) ? String(v.id) : videoId,
-            title: String(v.title).trim(),
-            channel: String(v.uploader || v.channel || 'Unknown').trim(),
-            duration: Number.isFinite(Number(v.duration)) ? Math.max(0, Math.round(Number(v.duration))) : 0,
-          });
-        } catch {
-          resolve(null);
-        }
+        const detail = String(stderr || error?.message || 'Unknown error').trim().split('\n')[0].slice(0, 200);
+        console.warn(`[YouTube] Import metadata failed for ${videoId}: ${detail}`);
+        resolve({ meta: null, error: detail });
       });
     });
   }
@@ -5712,17 +5760,20 @@ async function startServer() {
       }
 
       const failedIds: string[] = [];
-      const concurrency = 3;
+      let sampleError = '';
+      const concurrency = 6;
       const fetchedById = new Map<string, { id: string; title: string; channel: string; duration: number }>();
+      console.log(`[YouTube] Importing ${videoIds.length} link(s) (${toFetch.length} to resolve, ${resolvedItems.length} already in library)`);
       for (let i = 0; i < toFetch.length; i += concurrency) {
         const batch = toFetch.slice(i, i + concurrency);
         const results = await Promise.all(batch.map((id) => fetchYtVideoMetadataById(id)));
-        results.forEach((meta, idx) => {
+        results.forEach((result, idx) => {
           const vid = batch[idx];
-          if (meta) {
-            fetchedById.set(vid, meta);
+          if (result.meta) {
+            fetchedById.set(vid, result.meta);
           } else {
             failedIds.push(vid);
+            if (!sampleError && result.error) sampleError = result.error;
           }
         });
       }
@@ -5735,8 +5786,12 @@ async function startServer() {
       }
 
       if (orderedItems.length === 0) {
+        console.error(`[YouTube] Links import failed for all ${videoIds.length} video(s). Sample error: ${sampleError || 'none'}`);
         return res.status(502).json({
-          error: "Could not resolve any of the provided YouTube links",
+          error: sampleError
+            ? `Could not resolve any of the provided YouTube links (${sampleError})`
+            : "Could not resolve any of the provided YouTube links",
+          details: sampleError || undefined,
           failedCount: failedIds.length,
         });
       }
