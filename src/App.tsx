@@ -78,6 +78,7 @@ export default function App() {
   const [miniPlayerEnabled, setMiniPlayerEnabled] = useState<boolean>(true);
   const [miniPlayerTimeoutMinutes, setMiniPlayerTimeoutMinutes] = useState<number>(15);
   const [mpcResumeMinMinutes, setMpcResumeMinMinutes] = useState<number>(10);
+  const [ytAutoSaveSeconds, setYtAutoSaveSeconds] = useState<number>(4);
   const [noiseModulationPeriod, setNoiseModulationPeriod] = useState<number>(10);
   const [noiseModulationAmplitude, setNoiseModulationAmplitude] = useState<number>(80);
 
@@ -545,6 +546,7 @@ export default function App() {
           setMiniPlayerEnabled(config.miniPlayerEnabled !== undefined ? Boolean(config.miniPlayerEnabled) : true);
           setMiniPlayerTimeoutMinutes(typeof config.miniPlayerTimeoutMinutes === 'number' ? config.miniPlayerTimeoutMinutes : 15);
           setMpcResumeMinMinutes(typeof config.mpcResumeMinMinutes === 'number' ? config.mpcResumeMinMinutes : 10);
+          setYtAutoSaveSeconds(typeof config.ytAutoSaveSeconds === 'number' ? config.ytAutoSaveSeconds : 4);
           setNoiseModulationPeriod(config.noiseModulationPeriod || 10);
           setNoiseModulationAmplitude(config.noiseModulationAmplitude || 80);
           syncLanguageFromConfig(config.language);
@@ -990,6 +992,7 @@ export default function App() {
       miniPlayerEnabled,
       miniPlayerTimeoutMinutes,
       mpcResumeMinMinutes,
+      ytAutoSaveSeconds,
       noiseModulationPeriod,
       noiseModulationAmplitude
     };
@@ -1594,6 +1597,33 @@ export default function App() {
                     <option value={0}>{t('settings.mpcResumeDisabled')}</option>
                     {[5, 10, 15, 30].map((m) => (
                       <option key={m} value={m}>{t('settings.mpcResumeMinutes', { count: m })}</option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* YouTube Favorite Auto-Save Timeout */}
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-700/50 space-y-3">
+                  <div className="flex items-center gap-4">
+                    <div className="p-3 rounded-xl bg-white dark:bg-slate-800 text-red-500 shadow-sm">
+                      <Youtube className="w-6 h-6 stroke-[1.5]" />
+                    </div>
+                    <div>
+                      <div className="font-medium text-slate-800 dark:text-slate-200">{t('settings.ytAutoSaveTitle')}</div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400">{t('settings.ytAutoSaveDesc')}</div>
+                    </div>
+                  </div>
+                  <select
+                    value={ytAutoSaveSeconds}
+                    onChange={(e) => {
+                      const val = parseInt(e.target.value, 10);
+                      setYtAutoSaveSeconds(val);
+                      saveConfig({ ytAutoSaveSeconds: val });
+                    }}
+                    className="w-full px-4 py-2 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-red-500"
+                  >
+                    <option value={0}>{t('settings.ytAutoSaveOff')}</option>
+                    {[2, 3, 4, 5, 8, 10].map((s) => (
+                      <option key={s} value={s}>{t('settings.ytAutoSaveSeconds', { count: s })}</option>
                     ))}
                   </select>
                 </div>
@@ -2985,6 +3015,7 @@ export default function App() {
                 sleepTimerMinutes={musicSleepTimer}
                 disappearingQueue={musicDisappearingQueue}
                 mpcResumeMinMinutes={mpcResumeMinMinutes}
+                ytAutoSaveSeconds={ytAutoSaveSeconds}
                 noiseModulationPeriod={noiseModulationPeriod}
                 noiseModulationAmplitude={noiseModulationAmplitude}
               />

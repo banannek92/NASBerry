@@ -177,6 +177,7 @@ async function startServer() {
     miniPlayerEnabled: true,
     miniPlayerTimeoutMinutes: 15,
     mpcResumeMinMinutes: 10,
+    ytAutoSaveSeconds: 4,
     musicSleepTimer: 0,
     musicDisappearingQueue: false,
     noiseModulationPeriod: 10,
@@ -1042,6 +1043,10 @@ async function startServer() {
       if ("mpcResumeMinMinutes" in body) {
         const val = Number(body.mpcResumeMinMinutes);
         body.mpcResumeMinMinutes = Number.isFinite(val) && val >= 0 ? Math.min(240, Math.round(val)) : 10;
+      }
+      if ("ytAutoSaveSeconds" in body) {
+        const val = Number(body.ytAutoSaveSeconds);
+        body.ytAutoSaveSeconds = Number.isFinite(val) && val >= 0 ? Math.min(30, Math.round(val)) : 4;
       }
 
       const newConfig = await writeAppConfig({ ...currentConfig, ...body });
@@ -2753,6 +2758,7 @@ async function startServer() {
   const LEGACY_YT_LIBRARY_FILE = path.join(CACHE_DIR, 'youtube_library.json');
   const LEGACY_YT_COOKIES_FILE = path.join(CACHE_DIR, 'youtube_cookies.txt');
   const YT_LIBRARY_FILE = path.join(USER_DATA_DIR, 'youtube_library.json');
+  const YT_PLAYLISTS_FILE = path.join(USER_DATA_DIR, 'youtube_playlists.json');
   const YT_COOKIES_FILE = path.join(USER_DATA_DIR, 'youtube_cookies.txt');
   const YT_PROGRESS_FILE = path.join(USER_DATA_DIR, 'youtube_progress.json');
   const YT_STRATEGY_STATS_FILE = path.join(USER_DATA_DIR, 'youtube_strategy_stats.json');
@@ -3812,6 +3818,151 @@ async function startServer() {
         console.warn('[YouTube] Failed to save library:', e);
       }
     })();
+  }
+
+  const ALLOWED_YT_PLAYLIST_COLORS = new Set([
+    '#ef4444', '#f97316', '#f59e0b', '#10b981', '#06b6d4',
+    '#3b82f6', '#8b5cf6', '#ec4899', '#64748b',
+  ]);
+
+  function sanitizeYtPlaylistColor(raw: any): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim().toLowerCase();
+    return ALLOWED_YT_PLAYLIST_COLORS.has(trimmed) ? trimmed : undefined;
+  }
+
+  function sanitizeYtPlaylistEmoji(raw: any): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    return Array.from(trimmed).slice(0, 2).join('');
+  }
+
+  interface YtFavoritePlaylist {
+    id: string;
+    name: string;
+    videoIds: string[];
+    createdAt: number;
+    color?: string;
+    emoji?: string;
+  }
+
+  interface YtPlaylistsStore {
+    playlists: YtFavoritePlaylist[];
+    lastUsedPlaylistId: string;
+  }
+
+  let ytPlaylistsCache: YtPlaylistsStore | null = null;
+
+  function loadYtPlaylistsStore(): YtPlaylistsStore {
+    const lib = loadYtLibrary();
+    const libIds = new Set(lib.map((i: any) => i?.id).filter(Boolean));
+    if (ytPlaylistsCache) {
+      return ytPlaylistsCache;
+    }
+    if (fs.existsSync(YT_PLAYLISTS_FILE)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(YT_PLAYLISTS_FILE, 'utf-8'));
+        if (parsed && Array.isArray(parsed.playlists) && parsed.playlists.length > 0) {
+          const normalized: YtFavoritePlaylist[] = parsed.playlists
+            .filter((p: any) => p && typeof p.id === 'string' && p.id.trim())
+            .map((p: any) => {
+              const color = sanitizeYtPlaylistColor(p.color);
+              const emoji = sanitizeYtPlaylistEmoji(p.emoji);
+              return {
+                id: p.id,
+                name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : 'Favorites',
+                videoIds: Array.isArray(p.videoIds)
+                  ? Array.from(new Set(p.videoIds.filter((vid: any) => typeof vid === 'string' && libIds.has(vid))))
+                  : [],
+                createdAt: typeof p.createdAt === 'number' ? p.createdAt : Date.now(),
+                ...(color ? { color } : {}),
+                ...(emoji ? { emoji } : {}),
+              };
+            });
+          if (normalized.length > 0) {
+            // Ensure any library items missing from all playlists appear in the first playlist
+            const assigned = new Set<string>();
+            for (const p of normalized) {
+              for (const vid of p.videoIds) assigned.add(vid);
+            }
+            let migrated = false;
+            for (const item of lib) {
+              if (item?.id && !assigned.has(item.id)) {
+                normalized[0].videoIds.push(item.id);
+                assigned.add(item.id);
+                migrated = true;
+              }
+            }
+            const lastUsed =
+              typeof parsed.lastUsedPlaylistId === 'string' &&
+              normalized.some((p) => p.id === parsed.lastUsedPlaylistId)
+                ? parsed.lastUsedPlaylistId
+                : normalized[0].id;
+            ytPlaylistsCache = { playlists: normalized, lastUsedPlaylistId: lastUsed };
+            if (migrated) saveYtPlaylistsStore(ytPlaylistsCache);
+            return ytPlaylistsCache;
+          }
+        }
+      } catch (e) {
+        console.warn('[YouTube] Failed to parse playlists file, migrating from library:', e);
+      }
+    }
+
+    const defaultPlaylist: YtFavoritePlaylist = {
+      id: 'default',
+      name: 'Favorites',
+      videoIds: lib.map((i: any) => i?.id).filter((vid: any): vid is string => typeof vid === 'string'),
+      createdAt: Date.now(),
+    };
+    ytPlaylistsCache = {
+      playlists: [defaultPlaylist],
+      lastUsedPlaylistId: defaultPlaylist.id,
+    };
+    saveYtPlaylistsStore(ytPlaylistsCache);
+    return ytPlaylistsCache;
+  }
+
+  function saveYtPlaylistsStore(store: YtPlaylistsStore) {
+    ytPlaylistsCache = store;
+    const payload = JSON.stringify(store, null, 2);
+    (async () => {
+      try {
+        if (!fs.existsSync(USER_DATA_DIR)) {
+          await fs.promises.mkdir(USER_DATA_DIR, { recursive: true, mode: 0o700 });
+        }
+        await fs.promises.writeFile(YT_PLAYLISTS_FILE, payload);
+      } catch (e) {
+        console.warn('[YouTube] Failed to save playlists:', e);
+      }
+    })();
+  }
+
+  function ensureYtLibraryItem(item: any): any[] {
+    const lib = loadYtLibrary();
+    if (item?.id && !lib.some((i: any) => i.id === item.id)) {
+      const outcome = ytLastTrackOutcome.get(item.id);
+      const enrichedItem = outcome
+        ? {
+            ...item,
+            ...(outcome.isAgeRestricted ? { isAgeRestricted: true } : {}),
+            ...(outcome.preferredStrategy ? { preferredStrategy: outcome.preferredStrategy } : {}),
+          }
+        : item;
+      lib.push(enrichedItem);
+      saveYtLibrary(lib);
+    }
+    return lib;
+  }
+
+  function pruneOrphanYtLibraryItems(store: YtPlaylistsStore): any[] {
+    const referenced = new Set<string>();
+    for (const p of store.playlists) {
+      for (const vid of p.videoIds) referenced.add(vid);
+    }
+    const lib = loadYtLibrary().filter((i: any) => i?.id && referenced.has(i.id));
+    saveYtLibrary(lib);
+    return lib;
   }
 
   function updateYtStatusFromLibrary() {
@@ -5209,26 +5360,38 @@ async function startServer() {
   });
 
   app.get("/api/youtube/library", (_req, res) => {
-    res.json({ library: loadYtLibrary() });
+    const library = loadYtLibrary();
+    const store = loadYtPlaylistsStore();
+    res.json({
+      library,
+      playlists: store.playlists,
+      lastUsedPlaylistId: store.lastUsedPlaylistId,
+    });
   });
 
   app.post("/api/youtube/library", (req, res) => {
-    const item = req.body;
-    const lib = loadYtLibrary();
-    if (item?.id && !lib.some((i: any) => i.id === item.id)) {
-      const outcome = ytLastTrackOutcome.get(item.id);
-      const enrichedItem = outcome
-        ? {
-            ...item,
-            ...(outcome.isAgeRestricted ? { isAgeRestricted: true } : {}),
-            ...(outcome.preferredStrategy ? { preferredStrategy: outcome.preferredStrategy } : {}),
-          }
-        : item;
-      lib.push(enrichedItem);
-      saveYtLibrary(lib);
+    const { playlistId, ...item } = req.body || {};
+    const lib = ensureYtLibraryItem(item);
+    const store = loadYtPlaylistsStore();
+    let targetPlaylist =
+      store.playlists.find((p) => p.id === playlistId) ||
+      store.playlists.find((p) => p.id === store.lastUsedPlaylistId) ||
+      store.playlists[0];
+    if (targetPlaylist && item?.id) {
+      if (!targetPlaylist.videoIds.includes(item.id)) {
+        targetPlaylist.videoIds.push(item.id);
+      }
+      store.lastUsedPlaylistId = targetPlaylist.id;
+      saveYtPlaylistsStore(store);
     }
     updateYtStatusFromLibrary();
-    res.json({ success: true, library: lib });
+    res.json({
+      success: true,
+      library: lib,
+      playlists: store.playlists,
+      lastUsedPlaylistId: store.lastUsedPlaylistId,
+      savedPlaylistId: targetPlaylist?.id,
+    });
   });
 
   app.delete("/api/youtube/library/:id", (req, res) => {
@@ -5236,8 +5399,608 @@ async function startServer() {
     let lib = loadYtLibrary();
     lib = lib.filter((i: any) => i.id !== id);
     saveYtLibrary(lib);
+    const store = loadYtPlaylistsStore();
+    for (const p of store.playlists) {
+      p.videoIds = p.videoIds.filter((vid) => vid !== id);
+    }
+    saveYtPlaylistsStore(store);
     updateYtStatusFromLibrary();
-    res.json({ success: true, library: lib });
+    res.json({
+      success: true,
+      library: lib,
+      playlists: store.playlists,
+      lastUsedPlaylistId: store.lastUsedPlaylistId,
+    });
+  });
+
+  // Strict YouTube ID/URL parsers to prevent SSRF and option injection when calling yt-dlp
+  const YT_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+  const YT_PLAYLIST_ID_RE = /^[A-Za-z0-9_-]{10,64}$/;
+  const ALLOWED_YT_HOSTS = new Set([
+    'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com',
+    'youtu.be', 'www.youtu.be', 'youtube-nocookie.com', 'www.youtube-nocookie.com',
+  ]);
+
+  function extractYtVideoIdFromUrl(raw: string): string | null {
+    const trimmed = raw.trim().replace(/[),.;:!?'"<>\]}]+$/g, '').replace(/^[('"<{[]+/g, '');
+    if (!trimmed) return null;
+    if (YT_VIDEO_ID_RE.test(trimmed)) return trimmed;
+    let parsed: URL;
+    try {
+      parsed = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!ALLOWED_YT_HOSTS.has(host)) return null;
+    if (host === 'youtu.be' || host === 'www.youtu.be') {
+      const seg = parsed.pathname.split('/').filter(Boolean)[0] || '';
+      return YT_VIDEO_ID_RE.test(seg) ? seg : null;
+    }
+    const vParam = parsed.searchParams.get('v') || '';
+    if (YT_VIDEO_ID_RE.test(vParam)) return vParam;
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (parts.length >= 2 && (parts[0] === 'shorts' || parts[0] === 'live' || parts[0] === 'embed' || parts[0] === 'v')) {
+      return YT_VIDEO_ID_RE.test(parts[1]) ? parts[1] : null;
+    }
+    return null;
+  }
+
+  function extractYtVideoIdsFromText(rawText: string, maxCount = 100): string[] {
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    const tokens = rawText.split(/[\s,;|"'<>()[\]{}]+/).filter(Boolean);
+    for (const token of tokens) {
+      const id = extractYtVideoIdFromUrl(token);
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+        if (ids.length >= maxCount) break;
+      }
+    }
+    return ids;
+  }
+
+  function extractYtPlaylistIdFromUrl(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (YT_PLAYLIST_ID_RE.test(trimmed) && !trimmed.includes('/') && !trimmed.includes('.')) {
+      return trimmed;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (!ALLOWED_YT_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+    const listParam = parsed.searchParams.get('list') || '';
+    return YT_PLAYLIST_ID_RE.test(listParam) ? listParam : null;
+  }
+
+  function fetchYtVideoMetadataById(videoId: string): Promise<{ id: string; title: string; channel: string; duration: number } | null> {
+    if (!YT_VIDEO_ID_RE.test(videoId)) return Promise.resolve(null);
+    const safeUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const args = [
+      '--dump-json',
+      '--no-playlist',
+      '--skip-download',
+      '--no-warnings',
+      '--extractor-args',
+      'youtube:player_client=android',
+      '--',
+      safeUrl,
+    ];
+    return new Promise((resolve) => {
+      execFile(YT_DLP_BIN, args, { env: getAudioEnv(), timeout: 18000, maxBuffer: 1024 * 1024 * 4 }, (error, stdout) => {
+        if (error || !stdout) {
+          return resolve(null);
+        }
+        try {
+          const line = stdout.split('\n').find((l) => l.trim().startsWith('{'));
+          if (!line) return resolve(null);
+          const v = JSON.parse(line);
+          if (!v?.id || !v?.title) return resolve(null);
+          resolve({
+            id: YT_VIDEO_ID_RE.test(String(v.id)) ? String(v.id) : videoId,
+            title: String(v.title).trim(),
+            channel: String(v.uploader || v.channel || 'Unknown').trim(),
+            duration: Number.isFinite(Number(v.duration)) ? Math.max(0, Math.round(Number(v.duration))) : 0,
+          });
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+  }
+
+  app.post("/api/youtube/playlists", (req, res) => {
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const name = rawName.slice(0, 60);
+    if (!name) {
+      return res.status(400).json({ error: "Playlist name is required" });
+    }
+    const color = sanitizeYtPlaylistColor(req.body?.color);
+    const emoji = sanitizeYtPlaylistEmoji(req.body?.emoji);
+    const store = loadYtPlaylistsStore();
+    const newPlaylist: YtFavoritePlaylist = {
+      id: `pl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      videoIds: [],
+      createdAt: Date.now(),
+      ...(color ? { color } : {}),
+      ...(emoji ? { emoji } : {}),
+    };
+    store.playlists.push(newPlaylist);
+    if (req.body?.setLastUsed !== false) {
+      store.lastUsedPlaylistId = newPlaylist.id;
+    }
+    saveYtPlaylistsStore(store);
+    res.json({
+      success: true,
+      playlist: newPlaylist,
+      library: loadYtLibrary(),
+      playlists: store.playlists,
+      lastUsedPlaylistId: store.lastUsedPlaylistId,
+    });
+  });
+
+  app.put("/api/youtube/playlists/reorder", (req, res) => {
+    const rawIds = Array.isArray(req.body?.playlistIds) ? req.body.playlistIds : null;
+    if (!rawIds) {
+      return res.status(400).json({ error: "playlistIds array is required" });
+    }
+    const store = loadYtPlaylistsStore();
+    const map = new Map(store.playlists.map((p) => [p.id, p]));
+    const reordered: YtFavoritePlaylist[] = [];
+    const seen = new Set<string>();
+    for (const id of rawIds) {
+      if (typeof id === 'string' && map.has(id) && !seen.has(id)) {
+        seen.add(id);
+        reordered.push(map.get(id)!);
+      }
+    }
+    for (const p of store.playlists) {
+      if (!seen.has(p.id)) {
+        reordered.push(p);
+      }
+    }
+    store.playlists = reordered;
+    saveYtPlaylistsStore(store);
+    res.json({
+      success: true,
+      library: loadYtLibrary(),
+      playlists: store.playlists,
+      lastUsedPlaylistId: store.lastUsedPlaylistId,
+    });
+  });
+
+  app.post("/api/youtube/playlists/import-url", (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
+    const listId = extractYtPlaylistIdFromUrl(rawUrl);
+    if (!listId) {
+      return res.status(400).json({ error: "Invalid YouTube playlist URL" });
+    }
+    const safePlaylistUrl = `https://www.youtube.com/playlist?list=${listId}`;
+    const args = [
+      '--flat-playlist',
+      '--dump-single-json',
+      '--no-warnings',
+      '--playlist-end',
+      '200',
+      '--',
+      safePlaylistUrl,
+    ];
+    execFile(YT_DLP_BIN, args, { env: getAudioEnv(), timeout: 45000, maxBuffer: 1024 * 1024 * 16 }, (error, stdout, stderr) => {
+      if (error || !stdout) {
+        console.error('[YouTube] Playlist URL import failed:', error?.message || stderr);
+        return res.status(502).json({
+          error: "Failed to load YouTube playlist",
+          details: (stderr || error?.message || '').toString().slice(0, 400),
+        });
+      }
+      try {
+        const parsed = JSON.parse(stdout);
+        const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+        const fetchedTitle = typeof parsed?.title === 'string' && parsed.title.trim() ? parsed.title.trim().slice(0, 60) : 'Imported Playlist';
+        const validItems: Array<{ id: string; title: string; channel: string; duration: number }> = [];
+        const seenIds = new Set<string>();
+        for (const entry of entries) {
+          const eid = typeof entry?.id === 'string' ? entry.id.trim() : '';
+          if (!YT_VIDEO_ID_RE.test(eid) || seenIds.has(eid)) continue;
+          const etitle = typeof entry?.title === 'string' ? entry.title.trim() : '';
+          if (!etitle || etitle === '[Deleted video]' || etitle === '[Private video]') continue;
+          seenIds.add(eid);
+          validItems.push({
+            id: eid,
+            title: etitle,
+            channel: String(entry?.uploader || entry?.channel || parsed?.uploader || 'Unknown').trim(),
+            duration: Number.isFinite(Number(entry?.duration)) ? Math.max(0, Math.round(Number(entry.duration))) : 0,
+          });
+        }
+        if (validItems.length === 0) {
+          return res.status(404).json({ error: "No playable videos found in playlist" });
+        }
+
+        const store = loadYtPlaylistsStore();
+        let target: YtFavoritePlaylist | undefined;
+        if (req.body?.createNew) {
+          const customName = typeof req.body?.newName === 'string' ? req.body.newName.trim().slice(0, 60) : '';
+          target = {
+            id: `pl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            name: customName || fetchedTitle,
+            videoIds: [],
+            createdAt: Date.now(),
+          };
+          store.playlists.push(target);
+        } else {
+          target =
+            store.playlists.find((p) => p.id === req.body?.playlistId) ||
+            store.playlists.find((p) => p.id === store.lastUsedPlaylistId) ||
+            store.playlists[0];
+        }
+
+        let addedCount = 0;
+        let skippedCount = 0;
+        for (const item of validItems) {
+          ensureYtLibraryItem(item);
+          if (!target.videoIds.includes(item.id)) {
+            target.videoIds.push(item.id);
+            addedCount++;
+          } else {
+            skippedCount++;
+          }
+        }
+        store.lastUsedPlaylistId = target.id;
+        saveYtPlaylistsStore(store);
+        updateYtStatusFromLibrary();
+
+        res.json({
+          success: true,
+          addedCount,
+          skippedCount,
+          failedCount: 0,
+          totalFound: validItems.length,
+          playlistTitle: fetchedTitle,
+          targetPlaylistId: target.id,
+          targetPlaylistName: target.name,
+          library: loadYtLibrary(),
+          playlists: store.playlists,
+          lastUsedPlaylistId: store.lastUsedPlaylistId,
+        });
+      } catch (parseErr: any) {
+        console.error('[YouTube] Failed to parse playlist JSON:', parseErr?.message);
+        res.status(502).json({ error: "Failed to parse YouTube playlist response" });
+      }
+    });
+  });
+
+  app.post("/api/youtube/playlists/import-links", async (req, res) => {
+    try {
+      let videoIds: string[] = [];
+      if (typeof req.body?.text === 'string') {
+        videoIds = extractYtVideoIdsFromText(req.body.text, 100);
+      } else if (Array.isArray(req.body?.videoIds)) {
+        const seen = new Set<string>();
+        for (const rawId of req.body.videoIds) {
+          if (typeof rawId !== 'string') continue;
+          const id = extractYtVideoIdFromUrl(rawId);
+          if (id && !seen.has(id)) {
+            seen.add(id);
+            videoIds.push(id);
+            if (videoIds.length >= 100) break;
+          }
+        }
+      }
+
+      if (videoIds.length === 0) {
+        return res.status(400).json({ error: "No valid YouTube video links found" });
+      }
+
+      const libMap = new Map(loadYtLibrary().map((i: any) => [i.id, i]));
+      const resolvedItems: Array<{ id: string; title: string; channel: string; duration: number }> = [];
+      const toFetch: string[] = [];
+      for (const id of videoIds) {
+        const existing = libMap.get(id);
+        if (existing) {
+          resolvedItems.push(existing);
+        } else {
+          toFetch.push(id);
+        }
+      }
+
+      const failedIds: string[] = [];
+      const concurrency = 3;
+      const fetchedById = new Map<string, { id: string; title: string; channel: string; duration: number }>();
+      for (let i = 0; i < toFetch.length; i += concurrency) {
+        const batch = toFetch.slice(i, i + concurrency);
+        const results = await Promise.all(batch.map((id) => fetchYtVideoMetadataById(id)));
+        results.forEach((meta, idx) => {
+          const vid = batch[idx];
+          if (meta) {
+            fetchedById.set(vid, meta);
+          } else {
+            failedIds.push(vid);
+          }
+        });
+      }
+
+      // Preserve original user link order
+      const orderedItems: Array<{ id: string; title: string; channel: string; duration: number }> = [];
+      for (const id of videoIds) {
+        const item = libMap.get(id) || fetchedById.get(id);
+        if (item) orderedItems.push(item);
+      }
+
+      if (orderedItems.length === 0) {
+        return res.status(502).json({
+          error: "Could not resolve any of the provided YouTube links",
+          failedCount: failedIds.length,
+        });
+      }
+
+      const store = loadYtPlaylistsStore();
+      let target: YtFavoritePlaylist | undefined;
+      if (req.body?.createNew) {
+        const customName = typeof req.body?.newName === 'string' ? req.body.newName.trim().slice(0, 60) : '';
+        target = {
+          id: `pl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          name: customName || 'Imported Videos',
+          videoIds: [],
+          createdAt: Date.now(),
+        };
+        store.playlists.push(target);
+      } else {
+        target =
+          store.playlists.find((p) => p.id === req.body?.playlistId) ||
+          store.playlists.find((p) => p.id === store.lastUsedPlaylistId) ||
+          store.playlists[0];
+      }
+
+      let addedCount = 0;
+      let skippedCount = 0;
+      for (const item of orderedItems) {
+        ensureYtLibraryItem(item);
+        if (!target.videoIds.includes(item.id)) {
+          target.videoIds.push(item.id);
+          addedCount++;
+        } else {
+          skippedCount++;
+        }
+      }
+      store.lastUsedPlaylistId = target.id;
+      saveYtPlaylistsStore(store);
+      updateYtStatusFromLibrary();
+
+      res.json({
+        success: true,
+        addedCount,
+        skippedCount,
+        failedCount: failedIds.length,
+        failedIds,
+        totalFound: videoIds.length,
+        targetPlaylistId: target.id,
+        targetPlaylistName: target.name,
+        library: loadYtLibrary(),
+        playlists: store.playlists,
+        lastUsedPlaylistId: store.lastUsedPlaylistId,
+      });
+    } catch (err: any) {
+      console.error('[YouTube] Links import failed:', err?.message);
+      res.status(500).json({ error: "Failed to import YouTube links", details: err?.message });
+    }
+  });
+
+  app.put("/api/youtube/library/:id/playlists", (req, res) => {
+    const videoId = req.params.id;
+    if (!videoId) {
+      return res.status(400).json({ error: "Missing video ID" });
+    }
+    const rawPlaylistIds = Array.isArray(req.body?.playlistIds) ? req.body.playlistIds : null;
+    if (!rawPlaylistIds) {
+      return res.status(400).json({ error: "playlistIds array is required" });
+    }
+    const item = req.body?.item;
+    const selectedSet = new Set(rawPlaylistIds.filter((id: any): id is string => typeof id === 'string'));
+    const store = loadYtPlaylistsStore();
+
+    if (selectedSet.size > 0) {
+      if (item?.id === videoId) {
+        ensureYtLibraryItem(item);
+      } else if (!loadYtLibrary().some((i: any) => i.id === videoId)) {
+        return res.status(400).json({ error: "Video item metadata required to add to favorites" });
+      }
+    }
+
+    let firstAddedId: string | null = null;
+    let firstSelectedId: string | null = null;
+    for (const p of store.playlists) {
+      const had = p.videoIds.includes(videoId);
+      const want = selectedSet.has(p.id);
+      if (want) {
+        if (!firstSelectedId) firstSelectedId = p.id;
+        if (!had) {
+          p.videoIds.push(videoId);
+          if (!firstAddedId) firstAddedId = p.id;
+        }
+      } else if (had) {
+        p.videoIds = p.videoIds.filter((vid) => vid !== videoId);
+      }
+    }
+
+    if (firstAddedId) {
+      store.lastUsedPlaylistId = firstAddedId;
+    } else if (firstSelectedId) {
+      store.lastUsedPlaylistId = firstSelectedId;
+    }
+
+    const lib = pruneOrphanYtLibraryItems(store);
+    saveYtPlaylistsStore(store);
+    updateYtStatusFromLibrary();
+
+    res.json({
+      success: true,
+      library: lib,
+      playlists: store.playlists,
+      lastUsedPlaylistId: store.lastUsedPlaylistId,
+      isSaved: lib.some((i: any) => i.id === videoId),
+    });
+  });
+
+  app.patch("/api/youtube/playlists/:id", (req, res) => {
+    const store = loadYtPlaylistsStore();
+    const target = store.playlists.find((p) => p.id === req.params.id);
+    if (!target) {
+      return res.status(404).json({ error: "Playlist not found" });
+    }
+    let updated = false;
+    if (typeof req.body?.name === 'string') {
+      const trimmed = req.body.name.trim().slice(0, 60);
+      if (!trimmed) {
+        return res.status(400).json({ error: "Playlist name cannot be empty" });
+      }
+      target.name = trimmed;
+      updated = true;
+    }
+    if ('color' in (req.body || {})) {
+      const nextColor = sanitizeYtPlaylistColor(req.body.color);
+      if (nextColor) {
+        target.color = nextColor;
+      } else {
+        delete target.color;
+      }
+      updated = true;
+    }
+    if ('emoji' in (req.body || {})) {
+      const nextEmoji = sanitizeYtPlaylistEmoji(req.body.emoji);
+      if (nextEmoji) {
+        target.emoji = nextEmoji;
+      } else {
+        delete target.emoji;
+      }
+      updated = true;
+    }
+    if (!updated) {
+      return res.status(400).json({ error: "No valid fields to update" });
+    }
+    saveYtPlaylistsStore(store);
+    res.json({
+      success: true,
+      playlist: target,
+      library: loadYtLibrary(),
+      playlists: store.playlists,
+      lastUsedPlaylistId: store.lastUsedPlaylistId,
+    });
+  });
+
+  app.put("/api/youtube/playlists/:id/items/reorder", (req, res) => {
+    const rawIds = Array.isArray(req.body?.videoIds) ? req.body.videoIds : null;
+    if (!rawIds) {
+      return res.status(400).json({ error: "videoIds array is required" });
+    }
+    const store = loadYtPlaylistsStore();
+    const target = store.playlists.find((p) => p.id === req.params.id);
+    if (!target) {
+      return res.status(404).json({ error: "Playlist not found" });
+    }
+    const existing = new Set(target.videoIds);
+    const reordered: string[] = [];
+    const seen = new Set<string>();
+    for (const id of rawIds) {
+      if (typeof id === 'string' && existing.has(id) && !seen.has(id)) {
+        seen.add(id);
+        reordered.push(id);
+      }
+    }
+    for (const id of target.videoIds) {
+      if (!seen.has(id)) {
+        reordered.push(id);
+      }
+    }
+    target.videoIds = reordered;
+    saveYtPlaylistsStore(store);
+    res.json({
+      success: true,
+      library: loadYtLibrary(),
+      playlists: store.playlists,
+      lastUsedPlaylistId: store.lastUsedPlaylistId,
+    });
+  });
+
+  app.delete("/api/youtube/playlists/:id", (req, res) => {
+    const store = loadYtPlaylistsStore();
+    if (store.playlists.length <= 1) {
+      return res.status(400).json({ error: "Cannot delete the last playlist" });
+    }
+    const idx = store.playlists.findIndex((p) => p.id === req.params.id);
+    if (idx === -1) {
+      return res.status(404).json({ error: "Playlist not found" });
+    }
+    store.playlists.splice(idx, 1);
+    if (store.lastUsedPlaylistId === req.params.id) {
+      store.lastUsedPlaylistId = store.playlists[Math.max(0, idx - 1)].id;
+    }
+    const lib = pruneOrphanYtLibraryItems(store);
+    saveYtPlaylistsStore(store);
+    updateYtStatusFromLibrary();
+    res.json({
+      success: true,
+      library: lib,
+      playlists: store.playlists,
+      lastUsedPlaylistId: store.lastUsedPlaylistId,
+    });
+  });
+
+  app.post("/api/youtube/playlists/:id/items", (req, res) => {
+    const { item, moveFromPlaylistId } = req.body || {};
+    if (!item?.id) {
+      return res.status(400).json({ error: "Missing video item" });
+    }
+    const store = loadYtPlaylistsStore();
+    const target = store.playlists.find((p) => p.id === req.params.id);
+    if (!target) {
+      return res.status(404).json({ error: "Playlist not found" });
+    }
+    const lib = ensureYtLibraryItem(item);
+    if (moveFromPlaylistId && moveFromPlaylistId !== target.id) {
+      const source = store.playlists.find((p) => p.id === moveFromPlaylistId);
+      if (source) {
+        source.videoIds = source.videoIds.filter((vid) => vid !== item.id);
+      }
+    }
+    if (!target.videoIds.includes(item.id)) {
+      target.videoIds.push(item.id);
+    }
+    store.lastUsedPlaylistId = target.id;
+    saveYtPlaylistsStore(store);
+    updateYtStatusFromLibrary();
+    res.json({
+      success: true,
+      library: lib,
+      playlists: store.playlists,
+      lastUsedPlaylistId: store.lastUsedPlaylistId,
+      savedPlaylistId: target.id,
+    });
+  });
+
+  app.delete("/api/youtube/playlists/:id/items/:videoId", (req, res) => {
+    const store = loadYtPlaylistsStore();
+    const target = store.playlists.find((p) => p.id === req.params.id);
+    if (!target) {
+      return res.status(404).json({ error: "Playlist not found" });
+    }
+    target.videoIds = target.videoIds.filter((vid) => vid !== req.params.videoId);
+    const lib = pruneOrphanYtLibraryItems(store);
+    saveYtPlaylistsStore(store);
+    updateYtStatusFromLibrary();
+    res.json({
+      success: true,
+      library: lib,
+      playlists: store.playlists,
+      lastUsedPlaylistId: store.lastUsedPlaylistId,
+    });
   });
 
   app.get("/api/youtube/progress", (_req, res) => {
@@ -5385,6 +6148,21 @@ async function startServer() {
           playYtQueueItem(0, parsedStartAt);
         }
         break;
+      case "enqueue-many":
+        if (Array.isArray(payload) && payload.length > 0) {
+          const validItems = payload.filter((i: any) => i && i.id);
+          if (validItems.length > 0) {
+            const wasEmpty = ytQueue.length === 0;
+            const prevNextId = getNextAutoPlayYtItem()?.id;
+            ytQueue.push(...validItems);
+            if (!ytStatus.isActive) {
+              playYtQueueItem(wasEmpty ? 0 : ytQueue.length - validItems.length, parsedStartAt);
+            } else if (!prevNextId && getNextAutoPlayYtItem()?.id) {
+              maybePrefetchNextYtItem();
+            }
+          }
+        }
+        break;
       case "volume":
         sendMpvCommand(["set_property", "volume", payload]);
         break;
@@ -5392,7 +6170,7 @@ async function startServer() {
         return res.status(400).json({ error: "Unknown action" });
     }
     
-    res.json({ success: true });
+    res.json({ success: true, queue: ytQueue });
   });
 
   // =========================================================================

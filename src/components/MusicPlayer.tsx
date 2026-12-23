@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Play, Pause, SkipBack, SkipForward, Square, ListMusic, Plus, Volume2, Loader2, RefreshCw, Trash2, Library, Music, Folder, Search, MoreVertical, Disc, User, FileAudio, Shuffle, Repeat, Database, Waves, Bluetooth, Battery, Clock, Timer, X, Youtube, Heart, PlayCircle, PlusCircle, ChevronLeft, Activity, Check } from 'lucide-react';
+import { Play, Pause, SkipBack, SkipForward, Square, ListMusic, Plus, Volume2, Loader2, RefreshCw, Trash2, Library, Music, Folder, Search, MoreVertical, Disc, User, FileAudio, Shuffle, Repeat, Database, Waves, Bluetooth, Battery, Clock, Timer, X, Youtube, Heart, PlayCircle, PlusCircle, ChevronLeft, ChevronRight, Activity, Check, Edit2, FolderInput, ArrowUp, ArrowDown, ArrowUpDown, GripVertical, Upload, Link2 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { useAudioState } from '../contexts/AudioStateContext';
@@ -29,6 +29,7 @@ interface MusicPlayerProps {
   noiseModulationPeriod?: number;
   noiseModulationAmplitude?: number;
   mpcResumeMinMinutes?: number;
+  ytAutoSaveSeconds?: number;
 }
 
 const ACTIVE_TAB_STORAGE_KEY = 'nasberry_music_active_tab';
@@ -563,9 +564,10 @@ export default function MusicPlayer({
   disappearingQueue = false,
   noiseModulationPeriod = 10,
   noiseModulationAmplitude = 80,
-  mpcResumeMinMinutes = 10
+  mpcResumeMinMinutes = 10,
+  ytAutoSaveSeconds = 4
 }: MusicPlayerProps) {
-  const { showToast } = useFeedback();
+  const { showToast, confirmDialog } = useFeedback();
   const { t, language } = useLanguage();
   const naturalCollator = useMemo(
     () => new Intl.Collator(language, { numeric: true, sensitivity: 'base' }),
@@ -630,6 +632,104 @@ export default function MusicPlayer({
   const [ytSearchResults, setYtSearchResults] = useState<any[]>([]);
   const [ytSearchDebug, setYtSearchDebug] = useState<{command?: string, rawOutput?: string, rawError?: string} | null>(null);
   const [ytLibrary, setYtLibrary] = useState<any[]>([]);
+  const YT_PLAYLIST_COLORS = [
+    '#ef4444', '#f97316', '#f59e0b', '#10b981', '#06b6d4',
+    '#3b82f6', '#8b5cf6', '#ec4899', '#64748b',
+  ];
+  const YT_PLAYLIST_EMOJIS = ['🎵', '🎸', '🚗', '🏋️', '🌙', '☕', '🎧', '🔥', '🎉', '⭐', '🎹', '🌊'];
+  const YT_VIDEO_ID_CLIENT_RE = /^[A-Za-z0-9_-]{11}$/;
+  const YT_HOSTS_CLIENT = new Set([
+    'youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com',
+    'youtu.be', 'www.youtu.be', 'youtube-nocookie.com', 'www.youtube-nocookie.com',
+  ]);
+  const extractClientYtVideoIds = (rawText: string): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    const tokens = rawText.split(/[\s,;|"'<>()[\]{}]+/).filter(Boolean);
+    for (const token of tokens) {
+      const cleaned = token.trim().replace(/[),.;:!?'"<>\]}]+$/g, '').replace(/^[('"<{[]+/g, '');
+      if (!cleaned) continue;
+      let id: string | null = null;
+      if (YT_VIDEO_ID_CLIENT_RE.test(cleaned)) {
+        id = cleaned;
+      } else {
+        try {
+          const parsed = new URL(/^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`);
+          if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && YT_HOSTS_CLIENT.has(parsed.hostname.toLowerCase())) {
+            const h = parsed.hostname.toLowerCase();
+            if (h === 'youtu.be' || h === 'www.youtu.be') {
+              const seg = parsed.pathname.split('/').filter(Boolean)[0] || '';
+              if (YT_VIDEO_ID_CLIENT_RE.test(seg)) id = seg;
+            } else {
+              const v = parsed.searchParams.get('v') || '';
+              if (YT_VIDEO_ID_CLIENT_RE.test(v)) {
+                id = v;
+              } else {
+                const parts = parsed.pathname.split('/').filter(Boolean);
+                if (parts.length >= 2 && ['shorts', 'live', 'embed', 'v'].includes(parts[0]) && YT_VIDEO_ID_CLIENT_RE.test(parts[1])) {
+                  id = parts[1];
+                }
+              }
+            }
+          }
+        } catch {}
+      }
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+        if (out.length >= 100) break;
+      }
+    }
+    return out;
+  };
+
+  type YtPlaylistItem = {
+    id: string;
+    name: string;
+    videoIds: string[];
+    createdAt: number;
+    color?: string;
+    emoji?: string;
+  };
+
+  const [ytPlaylists, setYtPlaylists] = useState<YtPlaylistItem[]>([]);
+  const [ytLastUsedPlaylistId, setYtLastUsedPlaylistId] = useState<string>('default');
+  const [activeYtPlaylistId, setActiveYtPlaylistId] = useState<string>('default');
+  const [ytPlaylistFilter, setYtPlaylistFilter] = useState<string>('');
+  const [ytReorderMode, setYtReorderMode] = useState<boolean>(false);
+  const [draggedYtPlaylistId, setDraggedYtPlaylistId] = useState<string | null>(null);
+  const [dragOverYtPlaylistId, setDragOverYtPlaylistId] = useState<string | null>(null);
+  const [draggedYtTrackId, setDraggedYtTrackId] = useState<string | null>(null);
+  const [dragOverYtTrackId, setDragOverYtTrackId] = useState<string | null>(null);
+  const [editingYtPlaylistModal, setEditingYtPlaylistModal] = useState<{
+    id: string;
+    name: string;
+    color: string;
+    emoji: string;
+  } | null>(null);
+  const [creatingYtPlaylistTab, setCreatingYtPlaylistTab] = useState(false);
+  const [newYtPlaylistTabName, setNewYtPlaylistTabName] = useState('');
+  const [pendingYtSave, setPendingYtSave] = useState<{
+    item: any;
+    isExisting: boolean;
+    selectedPlaylistIds: string[];
+    autoTargetPlaylistId: string;
+    autoPaused: boolean;
+    remainingMs: number;
+    totalMs: number;
+    creatingNew: boolean;
+    newName: string;
+  } | null>(null);
+  const [ytImportModal, setYtImportModal] = useState<{
+    tab: 'playlist' | 'links';
+    playlistUrl: string;
+    linksText: string;
+    targetMode: 'current' | 'new';
+    newPlaylistName: string;
+    loading: boolean;
+    error: string;
+  } | null>(null);
+  const ytImportFileInputRef = useRef<HTMLInputElement | null>(null);
   const [pendingYtResume, setPendingYtResume] = useState<{
     video: { id: string; title: string; channel?: string; duration?: number };
     savedPosition: number;
@@ -937,12 +1037,32 @@ export default function MusicPlayer({
   };
 
   // --- YouTube Logic ---
+  const applyYtLibraryResponse = (data: any, preferredActiveId?: string) => {
+    const nextLib = Array.isArray(data?.library) ? data.library : [];
+    const nextPlaylists = Array.isArray(data?.playlists) ? data.playlists : [];
+    const nextLastUsed = typeof data?.lastUsedPlaylistId === 'string' && nextPlaylists.some((p: any) => p.id === data.lastUsedPlaylistId)
+      ? data.lastUsedPlaylistId
+      : (nextPlaylists[0]?.id || 'default');
+    setYtLibrary(nextLib);
+    setYtPlaylists(nextPlaylists);
+    setYtLastUsedPlaylistId(nextLastUsed);
+    setActiveYtPlaylistId((prev) => {
+      if (preferredActiveId && nextPlaylists.some((p: any) => p.id === preferredActiveId)) {
+        return preferredActiveId;
+      }
+      if (nextPlaylists.some((p: any) => p.id === prev)) {
+        return prev;
+      }
+      return nextLastUsed;
+    });
+  };
+
   const fetchYtLibrary = async () => {
     try {
       const res = await fetch('/api/youtube/library');
       if (res.ok) {
         const data = await res.json();
-        setYtLibrary(data.library);
+        applyYtLibraryResponse(data);
       }
     } catch (err) {
       console.error("Failed to fetch YouTube library", err);
@@ -1039,26 +1159,326 @@ export default function MusicPlayer({
     }
   };
 
-  const handleYtLibraryAction = async (action: 'add' | 'remove', item: any) => {
+  const commitSaveYtPlaylists = async (item: any, playlistIds: string[], toastKind: 'auto' | 'manage' = 'manage') => {
     try {
-      const method = action === 'add' ? 'POST' : 'DELETE';
-      const url = action === 'add' ? '/api/youtube/library' : `/api/youtube/library/${item.id}`;
-      const res = await fetch(url, {
-        method,
+      const res = await fetch(`/api/youtube/library/${encodeURIComponent(item.id)}/playlists`, {
+        method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: action === 'add' ? JSON.stringify(item) : undefined
+        body: JSON.stringify({ item, playlistIds }),
       });
       if (res.ok) {
         const data = await res.json();
-        setYtLibrary(data.library);
-        
-        // Update search results saved status
-        setYtSearchResults(prev => prev.map(r => r.id === item.id ? { ...r, isSaved: action === 'add' } : r));
+        applyYtLibraryResponse(data);
+        const nowSaved = Boolean(data.isSaved);
+        setYtSearchResults(prev => prev.map(r => r.id === item.id ? { ...r, isSaved: nowSaved } : r));
+        if (toastKind === 'auto' && playlistIds.length === 1) {
+          const targetPl = (data.playlists || []).find((p: any) => p.id === playlistIds[0]);
+          if (targetPl) {
+            showToast(t('music.ytSavedToPlaylist', { name: targetPl.name }), 'success');
+          }
+        } else if (playlistIds.length === 0) {
+          showToast(t('music.ytRemovedFromAll'), 'info');
+        } else {
+          showToast(t('music.ytUpdatedPlaylists', { title: item.title }), 'success');
+        }
       }
     } catch (err) {
-      console.error(`Failed to ${action} YouTube library item`, err);
+      console.error('Failed to update YouTube item playlists', err);
     }
   };
+
+  const openYtPlaylistModal = (item: any) => {
+    if (!item?.id) return;
+    const fallbackPlaylists: YtPlaylistItem[] = ytPlaylists.length > 0
+      ? ytPlaylists
+      : [{ id: 'default', name: t('music.ytFavorites'), videoIds: [], createdAt: Date.now() }];
+    const existingIds = fallbackPlaylists
+      .filter((p) => p.videoIds.includes(item.id))
+      .map((p) => p.id);
+    const isExisting = existingIds.length > 0;
+    const defaultPlId = fallbackPlaylists.some(p => p.id === ytLastUsedPlaylistId)
+      ? ytLastUsedPlaylistId
+      : fallbackPlaylists[0].id;
+    const totalMs = Math.max(0, ytAutoSaveSeconds) * 1000;
+    setPendingYtSave({
+      item,
+      isExisting,
+      selectedPlaylistIds: isExisting ? existingIds : [defaultPlId],
+      autoTargetPlaylistId: defaultPlId,
+      autoPaused: isExisting || totalMs === 0,
+      remainingMs: totalMs,
+      totalMs,
+      creatingNew: false,
+      newName: '',
+    });
+  };
+
+  const handleYtLibraryAction = async (_action: 'add' | 'remove' | 'manage', item: any) => {
+    openYtPlaylistModal(item);
+  };
+
+  const handleRemoveFromYtPlaylist = async (playlistId: string, item: any) => {
+    try {
+      const res = await fetch(
+        `/api/youtube/playlists/${encodeURIComponent(playlistId)}/items/${encodeURIComponent(item.id)}`,
+        { method: 'DELETE' }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        applyYtLibraryResponse(data, playlistId);
+        const stillExists = Array.isArray(data.library) && data.library.some((libItem: any) => libItem.id === item.id);
+        setYtSearchResults(prev => prev.map(r => r.id === item.id ? { ...r, isSaved: stillExists } : r));
+      }
+    } catch (err) {
+      console.error('Failed to remove video from playlist', err);
+    }
+  };
+
+  const handleCreateYtPlaylist = async (name: string, activate = true): Promise<string | null> => {
+    const trimmed = name.trim();
+    if (!trimmed) return null;
+    try {
+      const res = await fetch('/api/youtube/playlists', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: trimmed, setLastUsed: true }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        applyYtLibraryResponse(data, activate ? data.playlist?.id : undefined);
+        showToast(t('music.ytPlaylistCreated', { name: data.playlist?.name || trimmed }), 'success');
+        return data.playlist?.id || null;
+      }
+    } catch (err) {
+      console.error('Failed to create playlist', err);
+    }
+    return null;
+  };
+
+  const handleUpdateYtPlaylist = async (
+    playlistId: string,
+    patch: { name?: string; color?: string; emoji?: string }
+  ) => {
+    try {
+      const res = await fetch(`/api/youtube/playlists/${encodeURIComponent(playlistId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        applyYtLibraryResponse(data, playlistId);
+        const updatedName = data.playlist?.name || patch.name || '';
+        showToast(t('music.ytPlaylistUpdated', { name: updatedName }), 'success');
+      }
+    } catch (err) {
+      console.error('Failed to update playlist', err);
+    }
+  };
+
+  const handleDeleteYtPlaylist = async (playlist: { id: string; name: string }) => {
+    const confirmed = await confirmDialog({
+      title: t('music.ytDeletePlaylistTitle'),
+      message: t('music.ytDeletePlaylistMsg', { name: playlist.name }),
+      confirmLabel: t('music.ytDeletePlaylist'),
+      dangerous: true,
+    });
+    if (!confirmed) return;
+    try {
+      const res = await fetch(`/api/youtube/playlists/${encodeURIComponent(playlist.id)}`, {
+        method: 'DELETE',
+      });
+      if (res.ok) {
+        const data = await res.json();
+        applyYtLibraryResponse(data);
+        showToast(t('music.ytPlaylistDeleted', { name: playlist.name }), 'info');
+      }
+    } catch (err) {
+      console.error('Failed to delete playlist', err);
+    }
+  };
+
+  const handleReorderYtPlaylists = async (nextIds: string[]) => {
+    const plMap = new Map(ytPlaylists.map((p) => [p.id, p]));
+    const optimistic = nextIds.map((id) => plMap.get(id)).filter((p): p is YtPlaylistItem => Boolean(p));
+    if (optimistic.length > 0) setYtPlaylists(optimistic);
+    try {
+      const res = await fetch('/api/youtube/playlists/reorder', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ playlistIds: nextIds }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        applyYtLibraryResponse(data);
+      }
+    } catch (err) {
+      console.error('Failed to reorder playlists', err);
+      fetchYtLibrary();
+    }
+  };
+
+  const handleMoveYtPlaylistTab = (playlistId: string, direction: -1 | 1) => {
+    const idx = ytPlaylists.findIndex((p) => p.id === playlistId);
+    const targetIdx = idx + direction;
+    if (idx === -1 || targetIdx < 0 || targetIdx >= ytPlaylists.length) return;
+    const ids = ytPlaylists.map((p) => p.id);
+    const [moved] = ids.splice(idx, 1);
+    ids.splice(targetIdx, 0, moved);
+    handleReorderYtPlaylists(ids);
+  };
+
+  const handleReorderYtPlaylistItems = async (playlistId: string, nextVideoIds: string[]) => {
+    setYtPlaylists((prev) => prev.map((p) => (p.id === playlistId ? { ...p, videoIds: nextVideoIds } : p)));
+    try {
+      const res = await fetch(`/api/youtube/playlists/${encodeURIComponent(playlistId)}/items/reorder`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoIds: nextVideoIds }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        applyYtLibraryResponse(data, playlistId);
+      }
+    } catch (err) {
+      console.error('Failed to reorder playlist items', err);
+      fetchYtLibrary();
+    }
+  };
+
+  const handleMoveYtTrack = (playlist: YtPlaylistItem, videoId: string, direction: -1 | 1) => {
+    const validIds = playlist.videoIds.filter((vid) => ytLibrary.some((item: any) => item.id === vid));
+    const idx = validIds.indexOf(videoId);
+    const targetIdx = idx + direction;
+    if (idx === -1 || targetIdx < 0 || targetIdx >= validIds.length) return;
+    const [moved] = validIds.splice(idx, 1);
+    validIds.splice(targetIdx, 0, moved);
+    handleReorderYtPlaylistItems(playlist.id, validIds);
+  };
+
+  const handleEnqueueYtPlaylist = async (playlistName: string, items: any[]) => {
+    if (!items.length) return;
+    try {
+      const res = await fetch('/api/youtube/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'enqueue-many', payload: items }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.queue)) {
+          setYtQueue(data.queue);
+        }
+        showToast(t('music.ytPlaylistEnqueued', { count: items.length, name: playlistName }), 'success');
+      }
+    } catch (err) {
+      console.error('Failed to enqueue playlist', err);
+    }
+  };
+
+  const handleShufflePlayYtPlaylist = async (items: any[]) => {
+    if (!items.length) return;
+    const shuffled = [...items];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    await handleYtAction('play-replace', shuffled);
+    setYtView('player');
+  };
+
+  const handleSubmitYtImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ytImportModal || ytImportModal.loading) return;
+    const isPlaylistTab = ytImportModal.tab === 'playlist';
+    const currentPlaylistId = activeYtPlaylistId || ytPlaylists[0]?.id || 'default';
+    if (isPlaylistTab && !ytImportModal.playlistUrl.trim()) {
+      setYtImportModal((prev) => (prev ? { ...prev, error: t('music.ytImportErrorInvalidUrl') } : prev));
+      return;
+    }
+    if (!isPlaylistTab) {
+      const detected = extractClientYtVideoIds(ytImportModal.linksText);
+      if (detected.length === 0) {
+        setYtImportModal((prev) => (prev ? { ...prev, error: t('music.ytImportNoLinksDetected') } : prev));
+        return;
+      }
+    }
+
+    setYtImportModal((prev) => (prev ? { ...prev, loading: true, error: '' } : prev));
+    try {
+      const endpoint = isPlaylistTab
+        ? '/api/youtube/playlists/import-url'
+        : '/api/youtube/playlists/import-links';
+      const body = isPlaylistTab
+        ? {
+            url: ytImportModal.playlistUrl.trim(),
+            playlistId: currentPlaylistId,
+            createNew: ytImportModal.targetMode === 'new',
+            newName: ytImportModal.newPlaylistName.trim(),
+          }
+        : {
+            text: ytImportModal.linksText,
+            playlistId: currentPlaylistId,
+            createNew: ytImportModal.targetMode === 'new',
+            newName: ytImportModal.newPlaylistName.trim(),
+          };
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setYtImportModal((prev) =>
+          prev ? { ...prev, loading: false, error: data.error || t('music.ytImportErrorGeneric') } : prev
+        );
+        return;
+      }
+      applyYtLibraryResponse(data, data.targetPlaylistId);
+      const added = data.addedCount ?? 0;
+      const skipped = data.skippedCount ?? 0;
+      const failed = data.failedCount ?? 0;
+      const targetName = data.targetPlaylistName || '';
+      showToast(
+        failed > 0
+          ? t('music.ytImportDoneWithFailed', { added, name: targetName, skipped, failed })
+          : t('music.ytImportDone', { added, name: targetName, skipped }),
+        added > 0 ? 'success' : 'info'
+      );
+      setYtImportModal(null);
+    } catch (err: any) {
+      setYtImportModal((prev) =>
+        prev ? { ...prev, loading: false, error: err?.message || t('music.ytImportErrorGeneric') } : prev
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (
+      !pendingYtSave ||
+      pendingYtSave.isExisting ||
+      pendingYtSave.autoPaused ||
+      pendingYtSave.creatingNew ||
+      pendingYtSave.totalMs <= 0
+    ) {
+      return;
+    }
+    const timer = setInterval(() => {
+      setPendingYtSave((prev) => {
+        if (!prev || prev.isExisting || prev.autoPaused || prev.creatingNew || prev.totalMs <= 0) return prev;
+        const nextMs = prev.remainingMs - 100;
+        if (nextMs <= 0) {
+          const toSave = prev;
+          setTimeout(() => {
+            commitSaveYtPlaylists(toSave.item, [toSave.autoTargetPlaylistId], 'auto');
+          }, 0);
+          return null;
+        }
+        return { ...prev, remainingMs: nextMs };
+      });
+    }, 100);
+    return () => clearInterval(timer);
+  }, [pendingYtSave?.item?.id, pendingYtSave?.isExisting, pendingYtSave?.autoPaused, pendingYtSave?.creatingNew, pendingYtSave?.totalMs]);
 
   const executeYtQueueAdd = async (item: any, startAt?: number) => {
     const body = typeof startAt === 'number' ? { ...item, startAt } : item;
@@ -2389,7 +2809,7 @@ export default function MusicPlayer({
                                 {ytStatus.title}
                               </h2>
                               <button 
-                                onClick={() => ytQueue[ytCurrentIndex] && handleYtLibraryAction(ytStatus.isSaved ? 'remove' : 'add', ytQueue[ytCurrentIndex])}
+                                onClick={() => ytQueue[ytCurrentIndex] && handleYtLibraryAction('manage', ytQueue[ytCurrentIndex])}
                                 className="absolute right-4 top-1 p-2 text-slate-400 hover:text-red-500 transition-colors"
                               >
                                 <Heart className={`w-6 h-6 ${ytStatus.isSaved ? 'fill-red-500 text-red-500' : ''}`} />
@@ -2584,7 +3004,7 @@ export default function MusicPlayer({
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           <button 
-                            onClick={() => handleYtLibraryAction(ytLibrary.some(libItem => libItem.id === item.id) ? 'remove' : 'add', item)}
+                            onClick={() => handleYtLibraryAction('manage', item)}
                             className="p-2 text-slate-400 hover:text-red-500 transition-colors"
                           >
                             <Heart className={`w-4 h-4 ${ytLibrary.some(libItem => libItem.id === item.id) ? 'fill-red-500 text-red-500' : ''}`} />
@@ -2655,7 +3075,7 @@ export default function MusicPlayer({
                         </div>
                         <div className="flex items-center justify-end gap-2 mt-2 border-t border-slate-200 dark:border-slate-700 pt-2">
                           <button 
-                            onClick={() => handleYtLibraryAction(item.isSaved ? 'remove' : 'add', item)}
+                            onClick={() => handleYtLibraryAction('manage', item)}
                             className="flex items-center gap-1 px-3 py-1.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors"
                           >
                             <Heart className={`w-4 h-4 ${item.isSaved ? 'fill-red-500 text-red-500' : ''}`} />
@@ -2720,97 +3140,522 @@ export default function MusicPlayer({
                   </div>
                 </div>
               </div>
-            ) : (
-              <div className="flex flex-col h-full">
-                <div className="p-4 border-b border-slate-100 dark:border-slate-700 flex items-center justify-between gap-3 sticky top-0 bg-white dark:bg-slate-800 z-10">
-                  <div className="flex items-center gap-3">
-                    <button 
-                      onClick={() => setYtView('player')}
-                      className="p-2 -ml-2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
-                    >
-                      <ChevronLeft className="w-6 h-6" />
-                    </button>
-                    <h2 className="text-lg font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                      <Heart className="w-5 h-5 text-red-500 fill-red-500" />
-                      {t('music.ytFavoriteVideos')}
-                    </h2>
+            ) : (() => {
+              const effectivePlaylists: YtPlaylistItem[] = ytPlaylists.length > 0
+                ? ytPlaylists
+                : [{ id: 'default', name: t('music.ytFavorites'), videoIds: ytLibrary.map((i: any) => i.id), createdAt: 0 }];
+              const activePlaylist = effectivePlaylists.find((p) => p.id === activeYtPlaylistId) || effectivePlaylists[0];
+              const activePlaylistIdx = effectivePlaylists.findIndex((p) => p.id === activePlaylist.id);
+              const libMap = new Map<string, any>(ytLibrary.map((i: any) => [i.id, i]));
+              const activeItems = (activePlaylist?.videoIds || [])
+                .map((vid) => libMap.get(vid))
+                .filter((i): i is any => Boolean(i));
+              const filterNeedle = ytPlaylistFilter.trim().toLowerCase();
+              const visibleItems = filterNeedle
+                ? activeItems.filter((i) =>
+                    String(i.title || '').toLowerCase().includes(filterNeedle) ||
+                    String(i.channel || '').toLowerCase().includes(filterNeedle)
+                  )
+                : activeItems;
+              const canReorderTracks = ytReorderMode && !filterNeedle && activeItems.length > 1;
+
+              return (
+                <div className="flex flex-col h-full">
+                  {/* Header */}
+                  <div className="px-4 pt-3 pb-2 border-b border-slate-100 dark:border-slate-700/70 flex items-center justify-between gap-2 sticky top-0 bg-white dark:bg-slate-800 z-10">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <button
+                        onClick={() => setYtView('player')}
+                        className="p-2 -ml-2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors shrink-0"
+                        aria-label={t('common.back')}
+                      >
+                        <ChevronLeft className="w-6 h-6" />
+                      </button>
+                      <h2 className="text-lg font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2 truncate">
+                        <Heart className="w-5 h-5 text-red-500 fill-red-500 shrink-0" />
+                        <span className="truncate">{t('music.ytFavoriteVideos')}</span>
+                      </h2>
+                    </div>
                   </div>
-                  {ytLibrary.length > 0 && (
-                    <button
-                      onClick={() => {
-                        triggerYtPlayWithResumeCheck(ytLibrary[0], async (startAt) => {
-                          await handleYtAction('play-replace', ytLibrary, startAt);
-                          setYtView('player');
-                        });
-                      }}
-                      className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium bg-red-500 hover:bg-red-600 text-white rounded-xl transition-colors shrink-0"
-                    >
-                      <PlayCircle className="w-4 h-4" />
-                      {t('music.ytPlayAll')}
-                    </button>
-                  )}
-                </div>
-                <div className="p-4 overflow-y-auto flex-1 h-[500px]">
-                  <div className="space-y-3">
-                    {ytLibrary.map((item) => (
-                      <div key={item.id} className="flex flex-col p-3 bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-slate-100 dark:border-slate-700">
-                        <div className="flex items-start justify-between mb-2">
-                          <div className="min-w-0 flex-1 pr-4">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <p className="font-medium text-slate-800 dark:text-slate-200 truncate">{item.title}</p>
-                              {item.isAgeRestricted && (
-                                <span
-                                  className="shrink-0 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300 border border-amber-200 dark:border-amber-700/60"
-                                  title={item.preferredStrategy || '18+'}
-                                >
-                                  {t('music.ytAgeRestrictedBadge')}
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-sm text-slate-500 dark:text-slate-400 truncate">
-                              {item.channel} • {formatTime(item.duration)}
-                              {ytProgress[item.id]?.position >= 10 && (
-                                <span className="ml-2 text-amber-600 dark:text-amber-400 font-medium">
-                                  • {t('music.ytWatched', { time: formatTime(Math.floor(ytProgress[item.id].position)) })}
-                                </span>
-                              )}
-                            </p>
-                          </div>
+
+                  {/* Browser-tab-style playlist bar with drag-and-drop & color/emoji accents */}
+                  <div className="px-3 pt-2 bg-slate-100/80 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-700 flex items-end gap-1 overflow-x-auto">
+                    {effectivePlaylists.map((pl) => {
+                      const isActive = pl.id === activePlaylist.id;
+                      const isDropTarget = dragOverYtPlaylistId === pl.id && draggedYtPlaylistId !== pl.id;
+                      const count = pl.videoIds.filter((vid) => libMap.has(vid)).length;
+                      return (
+                        <div
+                          key={pl.id}
+                          draggable={effectivePlaylists.length > 1}
+                          onDragStart={(e) => {
+                            setDraggedYtPlaylistId(pl.id);
+                            e.dataTransfer.effectAllowed = 'move';
+                          }}
+                          onDragOver={(e) => {
+                            if (!draggedYtPlaylistId || draggedYtPlaylistId === pl.id) return;
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = 'move';
+                            setDragOverYtPlaylistId(pl.id);
+                          }}
+                          onDragLeave={() => {
+                            if (dragOverYtPlaylistId === pl.id) setDragOverYtPlaylistId(null);
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            const sourceId = draggedYtPlaylistId;
+                            setDraggedYtPlaylistId(null);
+                            setDragOverYtPlaylistId(null);
+                            if (!sourceId || sourceId === pl.id) return;
+                            const ids = effectivePlaylists.map((p) => p.id);
+                            const fromIdx = ids.indexOf(sourceId);
+                            const toIdx = ids.indexOf(pl.id);
+                            if (fromIdx === -1 || toIdx === -1) return;
+                            const [moved] = ids.splice(fromIdx, 1);
+                            ids.splice(toIdx, 0, moved);
+                            handleReorderYtPlaylists(ids);
+                          }}
+                          onDragEnd={() => {
+                            setDraggedYtPlaylistId(null);
+                            setDragOverYtPlaylistId(null);
+                          }}
+                          onClick={() => {
+                            setActiveYtPlaylistId(pl.id);
+                            setYtPlaylistFilter('');
+                          }}
+                          onDoubleClick={() => {
+                            setEditingYtPlaylistModal({
+                              id: pl.id,
+                              name: pl.name,
+                              color: pl.color || '',
+                              emoji: pl.emoji || '',
+                            });
+                          }}
+                          title={t('music.ytPlaylistNameHint')}
+                          className={`group relative flex items-center gap-1.5 px-3.5 py-2.5 min-h-[42px] max-w-[210px] shrink-0 rounded-t-xl cursor-pointer transition-all border border-b-0 ${
+                            isActive
+                              ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white border-slate-200 dark:border-slate-700 -mb-px z-10'
+                              : 'bg-slate-200/50 dark:bg-slate-800/40 text-slate-600 dark:text-slate-400 border-transparent hover:bg-slate-200/90 dark:hover:bg-slate-800/70'
+                          } ${isDropTarget ? 'ring-2 ring-red-400' : ''} ${draggedYtPlaylistId === pl.id ? 'opacity-50' : ''}`}
+                          style={pl.color && isActive ? { borderTopColor: pl.color, borderTopWidth: '3px' } : undefined}
+                        >
+                          {pl.color && !isActive && (
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: pl.color }}
+                            />
+                          )}
+                          {pl.emoji && <span className="text-sm leading-none shrink-0">{pl.emoji}</span>}
+                          <span className="text-sm font-medium truncate">{pl.name}</span>
+                          <span className={`text-xs tabular-nums shrink-0 ${isActive ? 'text-slate-400 dark:text-slate-400' : 'text-slate-400/80 dark:text-slate-500'}`}>
+                            {count}
+                          </span>
                         </div>
-                        <div className="flex items-center justify-end gap-2 mt-2 border-t border-slate-200 dark:border-slate-700 pt-2">
-                          <button 
-                            onClick={() => handleYtLibraryAction('remove', item)}
-                            className="flex items-center gap-1 px-3 py-1.5 text-sm font-medium text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors"
+                      );
+                    })}
+
+                    {creatingYtPlaylistTab ? (
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          const created = await handleCreateYtPlaylist(newYtPlaylistTabName, true);
+                          if (created) {
+                            setNewYtPlaylistTabName('');
+                            setCreatingYtPlaylistTab(false);
+                          }
+                        }}
+                        className="flex items-center gap-1 px-2 py-1.5 mb-1 bg-white dark:bg-slate-800 rounded-lg border border-red-400 shrink-0"
+                      >
+                        <input
+                          type="text"
+                          autoFocus
+                          value={newYtPlaylistTabName}
+                          onChange={(e) => setNewYtPlaylistTabName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              setCreatingYtPlaylistTab(false);
+                              setNewYtPlaylistTabName('');
+                            }
+                          }}
+                          placeholder={t('music.ytNewPlaylistPlaceholder')}
+                          className="w-32 text-sm bg-transparent text-slate-900 dark:text-white outline-none"
+                          maxLength={60}
+                        />
+                        <button
+                          type="submit"
+                          className="p-1 text-red-500 hover:text-red-600 transition-colors"
+                          aria-label={t('common.save')}
+                        >
+                          <Check className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCreatingYtPlaylistTab(false);
+                            setNewYtPlaylistTabName('');
+                          }}
+                          className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors"
+                          aria-label={t('common.cancel')}
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </form>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreatingYtPlaylistTab(true);
+                          setNewYtPlaylistTabName('');
+                        }}
+                        title={t('music.ytNewPlaylist')}
+                        aria-label={t('music.ytNewPlaylist')}
+                        className="flex items-center justify-center w-10 h-10 mb-0.5 rounded-t-xl text-slate-500 dark:text-slate-400 hover:text-red-500 hover:bg-slate-200/70 dark:hover:bg-slate-800/70 transition-colors shrink-0"
+                      >
+                        <Plus className="w-5 h-5" />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Active playlist toolbar */}
+                  <div className="px-4 py-2.5 bg-white dark:bg-slate-800 border-b border-slate-100 dark:border-slate-700/70 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditingYtPlaylistModal({
+                              id: activePlaylist.id,
+                              name: activePlaylist.name,
+                              color: activePlaylist.color || '',
+                              emoji: activePlaylist.emoji || '',
+                            })
+                          }
+                          className="flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg transition-colors"
+                          title={t('music.ytEditPlaylist')}
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">{t('music.ytEditPlaylist')}</span>
+                        </button>
+                        {effectivePlaylists.length > 1 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleMoveYtPlaylistTab(activePlaylist.id, -1)}
+                              disabled={activePlaylistIdx <= 0}
+                              className="p-1.5 min-h-[36px] min-w-[32px] flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-30 rounded-lg transition-colors"
+                              title={t('music.ytMoveTabLeft')}
+                              aria-label={t('music.ytMoveTabLeft')}
+                            >
+                              <ChevronLeft className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleMoveYtPlaylistTab(activePlaylist.id, 1)}
+                              disabled={activePlaylistIdx >= effectivePlaylists.length - 1}
+                              className="p-1.5 min-h-[36px] min-w-[32px] flex items-center justify-center text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-30 rounded-lg transition-colors"
+                              title={t('music.ytMoveTabRight')}
+                              aria-label={t('music.ytMoveTabRight')}
+                            >
+                              <ChevronRight className="w-4 h-4" />
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setYtImportModal({
+                              tab: 'playlist',
+                              playlistUrl: '',
+                              linksText: '',
+                              targetMode: 'current',
+                              newPlaylistName: '',
+                              loading: false,
+                              error: '',
+                            })
+                          }
+                          className="flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg transition-colors"
+                          title={t('music.ytImport')}
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">{t('music.ytImport')}</span>
+                        </button>
+                        {activeItems.length > 1 && !filterNeedle && (
+                          <button
+                            type="button"
+                            onClick={() => setYtReorderMode((prev) => !prev)}
+                            className={`flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] text-xs font-medium rounded-lg transition-colors ${
+                              ytReorderMode
+                                ? 'bg-red-50 dark:bg-red-500/15 text-red-600 dark:text-red-300'
+                                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                            }`}
+                            title={t('music.ytReorderTracks')}
                           >
-                            <Trash2 className="w-4 h-4" />
-                            {t('music.ytRemove')}
+                            <ArrowUpDown className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">{t('music.ytReorderTracks')}</span>
                           </button>
-                          <button 
-                            onClick={() => handleYtQueueAction('add', item)}
-                            className="flex items-center gap-1 px-3 py-1.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors"
+                        )}
+                        {effectivePlaylists.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteYtPlaylist(activePlaylist)}
+                            className="flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] text-xs font-medium text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors"
+                            title={t('music.ytDeletePlaylist')}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">{t('music.ytDeletePlaylist')}</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {activeItems.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleShufflePlayYtPlaylist(activeItems)}
+                            className="flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 rounded-xl transition-colors"
+                            title={t('music.ytShufflePlay')}
+                          >
+                            <Shuffle className="w-4 h-4" />
+                            <span className="hidden sm:inline">{t('music.ytShufflePlay')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleEnqueueYtPlaylist(activePlaylist.name, activeItems)}
+                            className="flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 rounded-xl transition-colors"
                           >
                             <PlusCircle className="w-4 h-4" />
-                            {t('music.ytEnqueue')}
+                            <span className="hidden sm:inline">{t('music.ytEnqueuePlaylist')}</span>
                           </button>
-                          <button 
+                          <button
+                            type="button"
                             onClick={() => {
-                              triggerYtPlayWithResumeCheck(item, async (startAt) => {
-                                await handleYtAction('play-now', item, startAt);
+                              triggerYtPlayWithResumeCheck(activeItems[0], async (startAt) => {
+                                await handleYtAction('play-replace', activeItems, startAt);
                                 setYtView('player');
                               });
                             }}
-                            className="flex items-center gap-1 px-3 py-1.5 text-sm font-medium bg-red-500 hover:bg-red-600 text-white rounded-lg transition-colors"
+                            className="flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] text-xs sm:text-sm font-medium bg-red-500 hover:bg-red-600 text-white rounded-xl transition-colors"
                           >
                             <PlayCircle className="w-4 h-4" />
-                            {t('music.ytPlay')}
+                            <span>{t('music.ytPlayAll')}</span>
                           </button>
                         </div>
+                      )}
+                    </div>
+
+                    {(activeItems.length > 3 || ytPlaylistFilter) && (
+                      <div className="relative">
+                        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={ytPlaylistFilter}
+                          onChange={(e) => setYtPlaylistFilter(e.target.value)}
+                          placeholder={t('music.ytFilterPlaceholder')}
+                          className="w-full pl-9 pr-9 py-2 bg-slate-100 dark:bg-slate-900/70 text-slate-900 dark:text-white rounded-xl text-sm border border-transparent focus:border-red-400 outline-none"
+                        />
+                        {ytPlaylistFilter && (
+                          <button
+                            type="button"
+                            onClick={() => setYtPlaylistFilter('')}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                            aria-label={t('music.ytClearFilter')}
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
-                    ))}
+                    )}
+                  </div>
+
+                  {/* Active playlist items */}
+                  <div className="p-4 overflow-y-auto flex-1 h-[460px]">
+                    {activeItems.length === 0 ? (
+                      <div className="flex flex-col items-center justify-center py-14 text-center text-slate-400 dark:text-slate-500 gap-3">
+                        <Heart className="w-10 h-10 opacity-25" />
+                        <div>
+                          <p className="text-sm font-medium text-slate-600 dark:text-slate-300">{t('music.ytPlaylistEmpty')}</p>
+                          <p className="text-xs mt-1">{t('music.ytPlaylistEmptyHint')}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setYtImportModal({
+                              tab: 'playlist',
+                              playlistUrl: '',
+                              linksText: '',
+                              targetMode: 'current',
+                              newPlaylistName: '',
+                              loading: false,
+                              error: '',
+                            })
+                          }
+                          className="mt-1 flex items-center gap-2 px-4 py-2 text-sm font-medium bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 rounded-xl transition-colors"
+                        >
+                          <Upload className="w-4 h-4" />
+                          {t('music.ytImportTitle')}
+                        </button>
+                      </div>
+                    ) : visibleItems.length === 0 ? (
+                      <div className="flex flex-col items-center justify-center py-14 text-center text-slate-400 dark:text-slate-500 gap-2">
+                        <Search className="w-8 h-8 opacity-30" />
+                        <p className="text-sm font-medium">{t('music.ytNoFilterMatches')}</p>
+                        <button
+                          type="button"
+                          onClick={() => setYtPlaylistFilter('')}
+                          className="text-xs text-red-500 hover:underline font-medium"
+                        >
+                          {t('music.ytClearFilter')}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        {visibleItems.map((item, idx) => {
+                          const otherPlaylists = effectivePlaylists.filter(
+                            (p) => p.id !== activePlaylist.id && p.videoIds.includes(item.id)
+                          );
+                          const isDropTarget = dragOverYtTrackId === item.id && draggedYtTrackId !== item.id;
+                          return (
+                            <div
+                              key={item.id}
+                              draggable={canReorderTracks}
+                              onDragStart={(e) => {
+                                if (!canReorderTracks) return;
+                                setDraggedYtTrackId(item.id);
+                                e.dataTransfer.effectAllowed = 'move';
+                              }}
+                              onDragOver={(e) => {
+                                if (!canReorderTracks || !draggedYtTrackId || draggedYtTrackId === item.id) return;
+                                e.preventDefault();
+                                e.dataTransfer.dropEffect = 'move';
+                                setDragOverYtTrackId(item.id);
+                              }}
+                              onDragLeave={() => {
+                                if (dragOverYtTrackId === item.id) setDragOverYtTrackId(null);
+                              }}
+                              onDrop={(e) => {
+                                if (!canReorderTracks) return;
+                                e.preventDefault();
+                                const sourceId = draggedYtTrackId;
+                                setDraggedYtTrackId(null);
+                                setDragOverYtTrackId(null);
+                                if (!sourceId || sourceId === item.id) return;
+                                const ids = activeItems.map((i) => i.id);
+                                const fromIdx = ids.indexOf(sourceId);
+                                const toIdx = ids.indexOf(item.id);
+                                if (fromIdx === -1 || toIdx === -1) return;
+                                const [moved] = ids.splice(fromIdx, 1);
+                                ids.splice(toIdx, 0, moved);
+                                handleReorderYtPlaylistItems(activePlaylist.id, ids);
+                              }}
+                              onDragEnd={() => {
+                                setDraggedYtTrackId(null);
+                                setDragOverYtTrackId(null);
+                              }}
+                              className={`flex flex-col p-3 bg-slate-50 dark:bg-slate-800/50 rounded-xl border transition-all ${
+                                isDropTarget
+                                  ? 'border-red-400 ring-1 ring-red-400'
+                                  : 'border-slate-100 dark:border-slate-700'
+                              } ${draggedYtTrackId === item.id ? 'opacity-50' : ''}`}
+                            >
+                              <div className="flex items-start justify-between gap-2 mb-2">
+                                {canReorderTracks && (
+                                  <div className="flex flex-col items-center gap-0.5 shrink-0 pt-0.5">
+                                    <button
+                                      type="button"
+                                      disabled={idx === 0}
+                                      onClick={() => handleMoveYtTrack(activePlaylist, item.id, -1)}
+                                      className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-25 transition-colors"
+                                      title={t('music.ytMoveUp')}
+                                      aria-label={t('music.ytMoveUp')}
+                                    >
+                                      <ArrowUp className="w-4 h-4" />
+                                    </button>
+                                    <GripVertical className="w-4 h-4 text-slate-300 dark:text-slate-600 cursor-grab hidden sm:block" />
+                                    <button
+                                      type="button"
+                                      disabled={idx === visibleItems.length - 1}
+                                      onClick={() => handleMoveYtTrack(activePlaylist, item.id, 1)}
+                                      className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-25 transition-colors"
+                                      title={t('music.ytMoveDown')}
+                                      aria-label={t('music.ytMoveDown')}
+                                    >
+                                      <ArrowDown className="w-4 h-4" />
+                                    </button>
+                                  </div>
+                                )}
+                                <div className="min-w-0 flex-1 pr-1">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <p className="font-medium text-slate-800 dark:text-slate-200 truncate">{item.title}</p>
+                                    {item.isAgeRestricted && (
+                                      <span
+                                        className="shrink-0 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300 border border-amber-200 dark:border-amber-700/60"
+                                        title={item.preferredStrategy || '18+'}
+                                      >
+                                        {t('music.ytAgeRestrictedBadge')}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-sm text-slate-500 dark:text-slate-400 truncate">
+                                    {item.channel} · {formatTime(item.duration)}
+                                    {ytProgress[item.id]?.position >= 10 && (
+                                      <span className="ml-2 text-amber-600 dark:text-amber-400 font-medium">
+                                        · {t('music.ytWatched', { time: formatTime(Math.floor(ytProgress[item.id].position)) })}
+                                      </span>
+                                    )}
+                                  </p>
+                                  {otherPlaylists.length > 0 && (
+                                    <p className="text-xs text-slate-400 dark:text-slate-500 truncate mt-0.5">
+                                      {t('music.ytAlsoIn', { names: otherPlaylists.map((p) => p.name).join(', ') })}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 mt-2 border-t border-slate-200 dark:border-slate-700 pt-2">
+                                <button
+                                  type="button"
+                                  onClick={() => openYtPlaylistModal(item)}
+                                  className="flex items-center gap-1 px-2.5 py-1.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors"
+                                  title={t('music.ytManagePlaylists')}
+                                >
+                                  <FolderInput className="w-4 h-4" />
+                                  <span className="hidden sm:inline">{t('music.ytManagePlaylists')}</span>
+                                </button>
+                                <button
+                                  onClick={() => handleRemoveFromYtPlaylist(activePlaylist.id, item)}
+                                  className="flex items-center gap-1 px-2.5 py-1.5 text-sm font-medium text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                  {t('music.ytRemove')}
+                                </button>
+                                <button
+                                  onClick={() => handleYtQueueAction('add', item)}
+                                  className="flex items-center gap-1 px-2.5 py-1.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors"
+                                >
+                                  <PlusCircle className="w-4 h-4" />
+                                  {t('music.ytEnqueue')}
+                                </button>
+                                <button
+                                  onClick={() => {
+                                    triggerYtPlayWithResumeCheck(item, async (startAt) => {
+                                      await handleYtAction('play-now', item, startAt);
+                                      setYtView('player');
+                                    });
+                                  }}
+                                  className="flex items-center gap-1 px-3 py-1.5 text-sm font-medium bg-red-500 hover:bg-red-600 text-white rounded-lg transition-colors"
+                                >
+                                  <PlayCircle className="w-4 h-4" />
+                                  {t('music.ytPlay')}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
           </motion.div>
         ) : null}
       </AnimatePresence>
@@ -3033,6 +3878,588 @@ export default function MusicPlayer({
           </div>
         </div>
       )}
+
+      {/* Save / Manage Multi-Playlist Membership Modal */}
+      {pendingYtSave && (() => {
+        const modalPlaylists: YtPlaylistItem[] = ytPlaylists.length > 0
+          ? ytPlaylists
+          : [{ id: 'default', name: t('music.ytFavorites'), videoIds: [], createdAt: 0 }];
+        const autoPl = modalPlaylists.find((p) => p.id === pendingYtSave.autoTargetPlaylistId) || modalPlaylists[0];
+        const showCountdown = !pendingYtSave.isExisting && pendingYtSave.totalMs > 0;
+        const secondsLeft = Math.max(1, Math.ceil(pendingYtSave.remainingMs / 1000));
+        const pct = pendingYtSave.totalMs > 0
+          ? Math.max(0, Math.min(100, (pendingYtSave.remainingMs / pendingYtSave.totalMs) * 100))
+          : 0;
+
+        const togglePlaylistId = (plId: string) => {
+          setPendingYtSave((prev) => {
+            if (!prev) return prev;
+            const exists = prev.selectedPlaylistIds.includes(plId);
+            const nextIds = exists
+              ? prev.selectedPlaylistIds.filter((id) => id !== plId)
+              : [...prev.selectedPlaylistIds, plId];
+            return { ...prev, selectedPlaylistIds: nextIds, autoPaused: true };
+          });
+        };
+
+        return (
+          <div
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+            onClick={() => setPendingYtSave(null)}
+          >
+            <div
+              className="w-full max-w-md bg-white dark:bg-slate-800 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700 p-5 sm:p-6 space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="p-2.5 bg-red-50 dark:bg-red-500/10 text-red-500 rounded-xl shrink-0">
+                    <Heart className="w-5 h-5 fill-red-500" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                      {t(pendingYtSave.isExisting ? 'music.ytManagePlaylistsTitle' : 'music.ytSaveToPlaylistTitle')}
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                      {pendingYtSave.item.title}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setPendingYtSave(null)}
+                  className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg transition-colors shrink-0"
+                  title={t('common.cancel')}
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {!pendingYtSave.isExisting && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                    <span>
+                      {!showCountdown
+                        ? t('music.ytAutoSaveDisabled')
+                        : pendingYtSave.autoPaused || pendingYtSave.creatingNew
+                        ? t('music.ytAutoSavePaused')
+                        : t('music.ytAutoSaveCountdown', { name: autoPl.name, sec: secondsLeft })}
+                    </span>
+                  </div>
+                  {showCountdown && (
+                    <div className="h-1.5 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all duration-100 ease-linear ${
+                          pendingYtSave.autoPaused || pendingYtSave.creatingNew ? 'bg-slate-400 dark:bg-slate-500' : 'bg-red-500'
+                        }`}
+                        style={{ width: `${pendingYtSave.autoPaused || pendingYtSave.creatingNew ? 100 : pct}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+                {modalPlaylists.map((pl) => {
+                  const isChecked = pendingYtSave.selectedPlaylistIds.includes(pl.id);
+                  return (
+                    <button
+                      key={pl.id}
+                      type="button"
+                      onClick={() => togglePlaylistId(pl.id)}
+                      className={`w-full flex items-center justify-between px-3.5 py-2.5 min-h-[44px] rounded-xl border text-left transition-colors ${
+                        isChecked
+                          ? 'bg-red-50 dark:bg-red-500/15 border-red-300 dark:border-red-500/50 text-red-700 dark:text-red-300'
+                          : 'bg-slate-50 dark:bg-slate-900/50 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700/70'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div
+                          className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                            isChecked
+                              ? 'bg-red-500 border-red-500 text-white'
+                              : 'border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800'
+                          }`}
+                        >
+                          {isChecked && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                        </div>
+                        {pl.emoji && <span className="text-sm leading-none shrink-0">{pl.emoji}</span>}
+                        {pl.color && (
+                          <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: pl.color }} />
+                        )}
+                        <span className="text-sm font-medium truncate">{pl.name}</span>
+                      </div>
+                      <span className="text-xs tabular-nums text-slate-400 shrink-0 ml-2">{pl.videoIds.length}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {pendingYtSave.creatingNew ? (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const createdId = await handleCreateYtPlaylist(pendingYtSave.newName, false);
+                    if (createdId) {
+                      setPendingYtSave((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              creatingNew: false,
+                              newName: '',
+                              autoPaused: true,
+                              selectedPlaylistIds: prev.selectedPlaylistIds.includes(createdId)
+                                ? prev.selectedPlaylistIds
+                                : [...prev.selectedPlaylistIds, createdId],
+                            }
+                          : prev
+                      );
+                    }
+                  }}
+                  className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-100 dark:border-slate-700"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    value={pendingYtSave.newName}
+                    onChange={(e) =>
+                      setPendingYtSave((prev) =>
+                        prev ? { ...prev, newName: e.target.value, autoPaused: true } : prev
+                      )
+                    }
+                    placeholder={t('music.ytNewPlaylistPlaceholder')}
+                    className="flex-1 px-3 py-2.5 bg-slate-100 dark:bg-slate-900 text-slate-900 dark:text-white rounded-xl text-sm border border-slate-200 dark:border-slate-700 focus:border-red-500 outline-none"
+                    maxLength={60}
+                  />
+                  <button
+                    type="submit"
+                    disabled={!pendingYtSave.newName.trim()}
+                    className="px-4 py-2.5 bg-red-500 hover:bg-red-600 disabled:opacity-50 text-white rounded-xl text-sm font-medium transition-colors shrink-0"
+                  >
+                    {t('common.save')}
+                  </button>
+                </form>
+              ) : (
+                <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-700">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingYtSave((prev) =>
+                          prev ? { ...prev, creatingNew: true, autoPaused: true } : prev
+                        )
+                      }
+                      className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-600 dark:text-red-300 bg-red-50 dark:bg-red-500/15 hover:bg-red-100 dark:hover:bg-red-500/25 rounded-xl transition-colors"
+                    >
+                      <Plus className="w-4 h-4" />
+                      {t('music.ytNewPlaylist')}
+                    </button>
+                    {pendingYtSave.isExisting && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const item = pendingYtSave.item;
+                          setPendingYtSave(null);
+                          commitSaveYtPlaylists(item, [], 'manage');
+                        }}
+                        className="px-3 py-2 text-xs font-medium text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-xl transition-colors"
+                      >
+                        {t('music.ytRemoveFromAll')}
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-col-reverse sm:flex-row gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPendingYtSave(null)}
+                      className="px-4 py-2.5 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 rounded-xl text-sm font-medium transition-colors"
+                    >
+                      {t('common.cancel')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const item = pendingYtSave.item;
+                        const ids = pendingYtSave.selectedPlaylistIds;
+                        setPendingYtSave(null);
+                        commitSaveYtPlaylists(item, ids, 'manage');
+                      }}
+                      className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-red-500 hover:bg-red-600 text-white rounded-xl text-sm font-medium transition-colors"
+                    >
+                      <Check className="w-4 h-4" />
+                      <span>
+                        {pendingYtSave.selectedPlaylistIds.length > 0
+                          ? `${t('music.ytSaveSelection')} (${pendingYtSave.selectedPlaylistIds.length})`
+                          : t('music.ytRemoveFromAll')}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Edit Playlist Tab Modal (Name, Color, Emoji) */}
+      {editingYtPlaylistModal && (
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+          onClick={() => setEditingYtPlaylistModal(null)}
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const trimmed = editingYtPlaylistModal.name.trim();
+              if (!trimmed) return;
+              const target = editingYtPlaylistModal;
+              setEditingYtPlaylistModal(null);
+              await handleUpdateYtPlaylist(target.id, {
+                name: trimmed,
+                color: target.color,
+                emoji: target.emoji,
+              });
+            }}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white dark:bg-slate-800 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700 p-5 sm:p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Edit2 className="w-4 h-4 text-red-500" />
+                {t('music.ytEditPlaylist')}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingYtPlaylistModal(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg"
+                title={t('common.cancel')}
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <input
+              type="text"
+              autoFocus
+              value={editingYtPlaylistModal.name}
+              onChange={(e) =>
+                setEditingYtPlaylistModal((prev) => (prev ? { ...prev, name: e.target.value } : prev))
+              }
+              placeholder={t('music.ytNewPlaylistPlaceholder')}
+              maxLength={60}
+              className="w-full px-3.5 py-2.5 bg-slate-100 dark:bg-slate-900 text-slate-900 dark:text-white rounded-xl text-sm border border-slate-200 dark:border-slate-700 focus:border-red-500 outline-none"
+            />
+
+            <div className="space-y-2">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">{t('music.ytTabColor')}</div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingYtPlaylistModal((prev) => (prev ? { ...prev, color: '' } : prev))}
+                  className={`px-2.5 py-1.5 text-xs rounded-lg border transition-colors ${
+                    !editingYtPlaylistModal.color
+                      ? 'border-red-400 bg-red-50 dark:bg-red-500/15 text-red-600 dark:text-red-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {t('music.ytNoColor')}
+                </button>
+                {YT_PLAYLIST_COLORS.map((hex) => (
+                  <button
+                    key={hex}
+                    type="button"
+                    onClick={() => setEditingYtPlaylistModal((prev) => (prev ? { ...prev, color: hex } : prev))}
+                    className={`w-8 h-8 rounded-full transition-transform ${
+                      editingYtPlaylistModal.color === hex
+                        ? 'scale-110 ring-2 ring-offset-2 ring-slate-900 dark:ring-white dark:ring-offset-slate-800'
+                        : 'hover:scale-105'
+                    }`}
+                    style={{ backgroundColor: hex }}
+                    aria-label={hex}
+                  />
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">{t('music.ytTabEmoji')}</div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setEditingYtPlaylistModal((prev) => (prev ? { ...prev, emoji: '' } : prev))}
+                  className={`px-2.5 py-1.5 text-xs rounded-lg border transition-colors ${
+                    !editingYtPlaylistModal.emoji
+                      ? 'border-red-400 bg-red-50 dark:bg-red-500/15 text-red-600 dark:text-red-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {t('music.ytNoEmoji')}
+                </button>
+                {YT_PLAYLIST_EMOJIS.map((em) => (
+                  <button
+                    key={em}
+                    type="button"
+                    onClick={() => setEditingYtPlaylistModal((prev) => (prev ? { ...prev, emoji: em } : prev))}
+                    className={`w-9 h-9 text-lg flex items-center justify-center rounded-lg border transition-colors ${
+                      editingYtPlaylistModal.emoji === em
+                        ? 'border-red-400 bg-red-50 dark:bg-red-500/15'
+                        : 'border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    {em}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row gap-2 pt-2 border-t border-slate-100 dark:border-slate-700">
+              <button
+                type="button"
+                onClick={() => setEditingYtPlaylistModal(null)}
+                className="px-4 py-2.5 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 rounded-xl text-sm font-medium transition-colors"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="submit"
+                disabled={!editingYtPlaylistModal.name.trim()}
+                className="flex-1 px-4 py-2.5 bg-red-500 hover:bg-red-600 disabled:opacity-50 text-white rounded-xl text-sm font-medium transition-colors"
+              >
+                {t('common.save')}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Import YouTube Playlist / Links (.txt) Modal */}
+      {ytImportModal && (() => {
+        const currentPl = ytPlaylists.find((p) => p.id === activeYtPlaylistId) || ytPlaylists[0];
+        const detectedIds = ytImportModal.tab === 'links' ? extractClientYtVideoIds(ytImportModal.linksText) : [];
+        return (
+          <div
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+            onClick={() => !ytImportModal.loading && setYtImportModal(null)}
+          >
+            <form
+              onSubmit={handleSubmitYtImport}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-lg bg-white dark:bg-slate-800 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-700 p-5 sm:p-6 space-y-4"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="p-2 bg-red-50 dark:bg-red-500/10 text-red-500 rounded-xl shrink-0">
+                    <Upload className="w-5 h-5" />
+                  </div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white truncate">
+                    {t('music.ytImportTitle')}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  disabled={ytImportModal.loading}
+                  onClick={() => setYtImportModal(null)}
+                  className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 disabled:opacity-40 rounded-lg"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Mode Switcher */}
+              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-900/70 rounded-xl">
+                <button
+                  type="button"
+                  disabled={ytImportModal.loading}
+                  onClick={() => setYtImportModal((prev) => (prev ? { ...prev, tab: 'playlist', error: '' } : prev))}
+                  className={`flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
+                    ytImportModal.tab === 'playlist'
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <ListMusic className="w-4 h-4" />
+                  <span className="truncate">{t('music.ytImportTabPlaylist')}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={ytImportModal.loading}
+                  onClick={() => setYtImportModal((prev) => (prev ? { ...prev, tab: 'links', error: '' } : prev))}
+                  className={`flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
+                    ytImportModal.tab === 'links'
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <Link2 className="w-4 h-4" />
+                  <span className="truncate">{t('music.ytImportTabLinks')}</span>
+                </button>
+              </div>
+
+              {ytImportModal.tab === 'playlist' ? (
+                <div className="space-y-2">
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+                    {t('music.ytImportPlaylistLabel')}
+                  </label>
+                  <input
+                    type="text"
+                    autoFocus
+                    disabled={ytImportModal.loading}
+                    value={ytImportModal.playlistUrl}
+                    onChange={(e) =>
+                      setYtImportModal((prev) => (prev ? { ...prev, playlistUrl: e.target.value, error: '' } : prev))
+                    }
+                    placeholder={t('music.ytImportPlaylistPlaceholder')}
+                    className="w-full px-3.5 py-2.5 bg-slate-100 dark:bg-slate-900 text-slate-900 dark:text-white rounded-xl text-sm border border-slate-200 dark:border-slate-700 focus:border-red-500 outline-none"
+                  />
+                  <p className="text-xs text-slate-500 dark:text-slate-400">{t('music.ytImportPlaylistHint')}</p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                      {t('music.ytImportLinksLabel')}
+                    </label>
+                    <button
+                      type="button"
+                      disabled={ytImportModal.loading}
+                      onClick={() => ytImportFileInputRef.current?.click()}
+                      className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-red-600 dark:text-red-300 bg-red-50 dark:bg-red-500/15 hover:bg-red-100 dark:hover:bg-red-500/25 rounded-lg transition-colors"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      {t('music.ytImportUploadTxt')}
+                    </button>
+                    <input
+                      ref={ytImportFileInputRef}
+                      type="file"
+                      accept=".txt,.text,.md,.csv,text/plain"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (!file) return;
+                        try {
+                          const content = await file.text();
+                          setYtImportModal((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  linksText: prev.linksText.trim()
+                                    ? `${prev.linksText.trim()}\n${content}`
+                                    : content,
+                                  error: '',
+                                }
+                              : prev
+                          );
+                        } catch {}
+                      }}
+                    />
+                  </div>
+                  <textarea
+                    rows={5}
+                    disabled={ytImportModal.loading}
+                    value={ytImportModal.linksText}
+                    onChange={(e) =>
+                      setYtImportModal((prev) => (prev ? { ...prev, linksText: e.target.value, error: '' } : prev))
+                    }
+                    placeholder={t('music.ytImportLinksPlaceholder')}
+                    className="w-full px-3.5 py-2.5 bg-slate-100 dark:bg-slate-900 text-slate-900 dark:text-white rounded-xl text-sm border border-slate-200 dark:border-slate-700 focus:border-red-500 outline-none resize-y font-mono text-xs"
+                  />
+                  <div className="flex flex-col gap-0.5 text-xs">
+                    <span className={detectedIds.length > 0 ? 'text-emerald-600 dark:text-emerald-400 font-medium' : 'text-slate-500 dark:text-slate-400'}>
+                      {detectedIds.length > 0
+                        ? t('music.ytImportDetectedCount', { count: detectedIds.length })
+                        : t('music.ytImportNoLinksDetected')}
+                    </span>
+                    <span className="text-slate-400 dark:text-slate-500">{t('music.ytImportLinksHint')}</span>
+                  </div>
+                </div>
+              )}
+
+              {/* Destination choice */}
+              <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-700">
+                <div className="text-xs font-medium text-slate-600 dark:text-slate-300">{t('music.ytImportTargetLabel')}</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={ytImportModal.loading}
+                    onClick={() => setYtImportModal((prev) => (prev ? { ...prev, targetMode: 'current' } : prev))}
+                    className={`px-3 py-2 rounded-xl border text-left text-xs font-medium truncate transition-colors ${
+                      ytImportModal.targetMode === 'current'
+                        ? 'border-red-400 bg-red-50 dark:bg-red-500/15 text-red-700 dark:text-red-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {t('music.ytImportIntoCurrent', { name: currentPl?.name || t('music.ytFavorites') })}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={ytImportModal.loading}
+                    onClick={() => setYtImportModal((prev) => (prev ? { ...prev, targetMode: 'new' } : prev))}
+                    className={`px-3 py-2 rounded-xl border text-left text-xs font-medium truncate transition-colors ${
+                      ytImportModal.targetMode === 'new'
+                        ? 'border-red-400 bg-red-50 dark:bg-red-500/15 text-red-700 dark:text-red-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {t('music.ytImportIntoNew')}
+                  </button>
+                </div>
+                {ytImportModal.targetMode === 'new' && (
+                  <input
+                    type="text"
+                    disabled={ytImportModal.loading}
+                    value={ytImportModal.newPlaylistName}
+                    onChange={(e) =>
+                      setYtImportModal((prev) => (prev ? { ...prev, newPlaylistName: e.target.value } : prev))
+                    }
+                    placeholder={t('music.ytImportNewNamePlaceholder')}
+                    maxLength={60}
+                    className="w-full px-3.5 py-2 bg-slate-100 dark:bg-slate-900 text-slate-900 dark:text-white rounded-xl text-sm border border-slate-200 dark:border-slate-700 focus:border-red-500 outline-none"
+                  />
+                )}
+              </div>
+
+              {ytImportModal.error && (
+                <p className="text-xs font-medium text-red-500 bg-red-50 dark:bg-red-900/20 px-3 py-2 rounded-xl border border-red-200 dark:border-red-800/50">
+                  {ytImportModal.error}
+                </p>
+              )}
+
+              <div className="flex flex-col-reverse sm:flex-row gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={ytImportModal.loading}
+                  onClick={() => setYtImportModal(null)}
+                  className="px-4 py-2.5 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 disabled:opacity-50 text-slate-700 dark:text-slate-200 rounded-xl text-sm font-medium transition-colors"
+                >
+                  {t('common.cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    ytImportModal.loading ||
+                    (ytImportModal.tab === 'playlist'
+                      ? !ytImportModal.playlistUrl.trim()
+                      : detectedIds.length === 0)
+                  }
+                  className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-red-500 hover:bg-red-600 disabled:opacity-50 text-white rounded-xl text-sm font-medium transition-colors"
+                >
+                  {ytImportModal.loading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>{t('music.ytImporting')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Upload className="w-4 h-4" />
+                      <span>{t('music.ytImportButton')}</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
     </div>
   );
 }

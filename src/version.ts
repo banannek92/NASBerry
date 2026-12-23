@@ -1,10 +1,12 @@
 /**
  * Application version metadata and release changelog displayed in Settings -> System.
  */
-export const APP_VERSION = "1.25.5";
-export const APP_BUILD_DATE = "2026-12-21 21:09:34";
+export const APP_VERSION = "1.27.0";
+export const APP_BUILD_DATE = "2026-12-23 13:48:00";
 export const APP_AUTHOR = "NASBerry";
 export const APP_CHANGELOG = [
+  "1.27.0 - Expanded YouTube Favorite Playlists: multi-playlist membership checkmarks per video (with 'Also in' indicator & Remove from all), Shuffle Play button, drag-and-drop and arrow reordering for both playlist tabs and tracks, in-playlist search filter, custom tab colors and emoji icons, configurable auto-save timeout in Settings -> Player & Audio, and Import modal supporting both YouTube playlist URLs (up to 200 items) and pasted/.txt lists of individual video links separated by any whitespace or delimiter (up to 100 items)",
+  "1.26.0 - Added browser-tab-style YouTube Favorite Playlists (~/.nasberry/youtube_playlists.json) with auto-migration of existing favorites, inline tab rename, + creation button, enqueue-whole-playlist & play-all controls, per-track move/remove actions, and a save-to-playlist popup with pre-selected last used folder, 4s auto-save countdown, and inline new playlist creation that pauses auto-save",
   "1.25.5 - Triggered YouTube next-track pre-fetch immediately when a track enters the next-up queue slot (instead of waiting until 28s before the current song ends) so manual skips are faster",
   "1.25.4 - Prioritized Node.js over Deno as the default yt-dlp JS runtime on Node 20+ (benchmarked faster on ARM64 Raspberry Pi 5 with automatic Deno fallback) and added a 10-minute verified stream URL cache (evicted on mpv failure) for instant replays",
   "1.25.3 - Improved update script path resolution in /api/system/update: expands ~/ paths and resolves relative paths against the server.ts directory first (falling back to process.cwd()) so updates work regardless of service working directory",
